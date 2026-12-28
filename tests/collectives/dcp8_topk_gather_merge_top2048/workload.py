@@ -13,6 +13,9 @@ def make_plane(seed, rank, rows, ties):
     scores = torch.randn(rows, K, generator=g) * 4
     if ties == 2:
         scores = torch.ones(rows, K)
+    elif ties == 7:
+        # real scores of long contexts: all in one half-octave bin of the first histogram
+        scores = scores * 0.0125 + 8
     elif ties:
         scores = scores.round()
     if ties == 6 and rank == 0:
