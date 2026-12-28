@@ -22,6 +22,11 @@ per workgroup (one word each, read at the start and written at the end by the sa
 fixed grid runs once per call and every rank makes the same calls, so all epochs equal the call count. No input address
 is exchanged: eager and graph calls are the same.
 
+With ``FULL_LINES`` (the default) F1 and F2 are one 64 B line a workgroup, source and hop instead of a word a row, and the
+line of F2 carries the sums of squares: eight 8-byte pairs (``ssq`` of row j % RB, epoch), each stored at once, so a pair
+whose epoch is this call's holds this call's sum. A store that fills a part of a line that other ranks write too costs
+the link and the memory more than a full line does.
+
 Up projection. A workgroup owns 16 x NSUB output columns (n tile ``nt``; NSUB is 1 up to 64 rows, else 2) and ``MPG`` 16-token
 tiles (m group ``g``; groups_of(rows) groups, so 224 workgroups at most) over the whole K; wave w of its 8 takes the 448 K
 columns [448 w, 448 (w + 1)). The weights are the MFMA A operand straight from global memory (16 rows x 4 lane groups, 16 B
@@ -36,6 +41,8 @@ every call (slots beyond the call's tiles only advance their epoch word), which 
 Modes: ``fused`` (above), ``ar`` (only the all-reduce, waiting for its flags) and ``up`` (only the up projection on a
 ``lat`` filled by an earlier launch).
 """
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
@@ -76,7 +83,12 @@ F1 = 0  # F1 (row, source): MAX_ROWS x WORLD words
 F2 = MAX_RB * LINE  # F2 (row, owner): MAX_ROWS x WORLD words
 INBOX = 2 * MAX_RB * LINE
 INBOX_BYTES = WORLD * MAX_ROWS * SL * 2
-BUF_BYTES = INBOX + INBOX_BYTES
+LF1 = INBOX + INBOX_BYTES  # full-line flags: [all-reduce workgroup][source], a 64 B line of the epoch
+LF2 = LF1 + MAX_RB * WORLD * 64  # [all-reduce workgroup][owner], a 64 B line of eight (sum of squares, epoch) pairs
+BUF_BYTES = LF2 + MAX_RB * WORLD * 64
+# hand-offs in full 64 B lines, one a workgroup and hop, the sums of squares inside the second one;
+# AMD_KERNELS_LATENT_TAIL_FULL_LINES=0: a 4-byte word a row, hop and value
+FULL_LINES = os.environ.get("AMD_KERNELS_LATENT_TAIL_FULL_LINES", "1") != "0"
 LAT_BYTES = MAX_ROWS * K * 2
 SSQ_BYTES = MAX_ROWS * WORLD * 4
 LAT_ALLOC = LAT_BYTES + SSQ_BYTES  # the ``lat`` buffer: xn rows, then ssq[row][owner] fp32
@@ -112,6 +124,13 @@ def mpg_of(mt: int, groups: int = GROUPS) -> int:
     return (mt + groups - 1) // groups
 
 
+def _store_pair(addr, lo, hi):
+    """One system-scope 8-byte store of the words (lo, hi): a reader never sees one without the other."""
+    v = Vec.from_elements([fx.Int32(lo), fx.Int32(hi)], fx.Int32).bitcast(fx.Int64)[0]
+    p = fx.inttoptr(fx.PointerType.get(T.i64, address_space=fx.AddressSpace.Global, alignment=8), fx.Int64(addr))
+    llvm.StoreOp(fx.as_ir_value(v), p.llvm_ptr, alignment=8, ordering=llvm.AtomicOrdering.monotonic, syncscope="")
+
+
 def _lds_ptr(byte_addr):
     return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), fx.as_ir_value(fx.Int64(byte_addr)))
 
@@ -134,7 +153,7 @@ def mfma_wait(v):
 
 @launcher
 def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int = GROUPS, nsub: int = NSUB,
-                 slots: bool = False):
+                 slots: bool = False, full: bool = FULL_LINES):
     """``mpg``: 16-token tiles of an m group (rows <= 64 mpg); ``ts``: each workgroup stores ``s_memrealtime`` (10 ns) stamps
     of its phases into ``arg_ts`` ([workgroup][wave][8] words, a profiling build)."""
     assert mode in ("fused", "ar", "up") and groups % 2 == 0 and groups * (NTILES // nsub) <= K2_WGS and 1 <= mpg <= (MAX_MT + groups - 1) // groups and rb in ((1, 2) if slots else (2, 4, 8))
@@ -142,8 +161,8 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
     nt2 = NTILES // nsub  # workgroup n tiles of 16 * nsub columns
     RB = rb
     UP0 = MAX_RB if mode == "fused" else 0  # first up-projection workgroup
-    LDS = NWAVES * 16 * XROW + NWAVES * mpg * nsub * 1024
-    name = f"latent_tail_h3584_n896_{mode}_mpg{mpg}_rb{rb}_g{groups}_n{nsub}" + ("_slots" if slots else "") + ("_ts" if ts else "")
+    LDS = NWAVES * 16 * XROW + NWAVES * mpg * nsub * 1024 + (mpg * 16 * WORLD * 4 if full else 0)
+    name = f"latent_tail_h3584_n896_{mode}_mpg{mpg}_rb{rb}_g{groups}_n{nsub}" + ("_slots" if slots else "") + ("_fl" if full else "") + ("_ts" if ts else "")
     grid = (MAX_RB if do_ar else 0) + (nt2 * (K2_WGS // nt2) if do_up else 0)  # the grid is the same for every call: all epoch words advance together
 
     @fx.struct
@@ -197,6 +216,12 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                 buffer_ops.buffer_store(fx.Int64(t).to(fx.Int32), at(arg_ts, 1 << 26), (bid * NWAVES + wave) * 16 + k,
                                         mask=lane == 0)
 
+        def line_f1(rb, src):
+            return LF1 + (fx.Int64(rb) * WORLD + fx.Int64(src)) * 64
+
+        def line_f2(rb, src):
+            return LF2 + (fx.Int64(rb) * WORLD + fx.Int64(src)) * 64
+
         def send_done(row, e):
             """F2 (row, me) = e at every rank (the first eight lanes): this owner's slice of ``row`` has landed."""
             flag_store(sel8(lane, bs) + F2 + (fx.Int64(row) * WORLD + fx.Int64(i32_me)) * 4, e)
@@ -235,12 +260,18 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                     stamp(1, True)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     stamp(2)
-                    for j in range_constexpr(RB):
-                        rj = rb * RB + j
-                        if (lane == j) & (rj < i32_m):
-                            flag_store(sel8(wave, bs) + F1 + (fx.Int64(rj) * WORLD + fx.Int64(i32_me)) * 4, e)
-                    if (lane < WORLD) & wrow:
-                        spin_load(mine + F1 + (fx.Int64(row) * WORLD + fx.Int64(lane)) * 4, e)
+                    if const_expr(full):
+                        if lane < 8:
+                            _store_pair(sel8(wave, bs) + line_f1(rb, i32_me) + fx.Int64(lane) * 8, e, e)
+                        if (lane < WORLD) & wrow:
+                            spin_load(mine + line_f1(rb, lane), e)
+                    else:
+                        for j in range_constexpr(RB):
+                            rj = rb * RB + j
+                            if (lane == j) & (rj < i32_m):
+                                flag_store(sel8(wave, bs) + F1 + (fx.Int64(rj) * WORLD + fx.Int64(i32_me)) * 4, e)
+                        if (lane < WORLD) & wrow:
+                            spin_load(mine + F1 + (fx.Int64(row) * WORLD + fx.Int64(lane)) * 4, e)
                 else:
                     xr = at(arg_x, i32_m * i32_sx * 2)
                     mine_pk = [pack(xr, row * (i32_sx // 2) + d * (SL // 2) + p * 4, ok) for d in range_constexpr(WORLD)]
@@ -251,7 +282,13 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                     stamp(1, True)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     stamp(2)
-                    if (lane < WORLD) & (lane != i32_me) & wrow:
+                    if const_expr(full):
+                        fx.gpu.barrier()  # the workgroup's rows are at the peers
+                        if (wave == 0) & (lane // 8 != i32_me):
+                            _store_pair(sel8(lane // 8, bs) + line_f1(rb, i32_me) + fx.Int64(lane % 8) * 8, e, e)
+                        if (lane < WORLD) & (lane != i32_me) & wrow:
+                            spin_load(mine + line_f1(rb, lane), e)
+                    elif (lane < WORLD) & (lane != i32_me) & wrow:
                         flag_store(sel8(lane, bs) + F1 + (fx.Int64(row) * WORLD + fx.Int64(i32_me)) * 4, e)
                         spin_load(mine + F1 + (fx.Int64(row) * WORLD + fx.Int64(lane)) * 4, e)
                 stamp(3)
@@ -285,11 +322,24 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                     lat = at(lats[d], LAT_ALLOC)
                     buffer_ops.buffer_store(res, lat, row * (K // 2) + i32_me * (SL // 2) + p * 4, mask=ok,
                                             cache_modifier=SYS)
-                    buffer_ops.buffer_store(ssq, lat, (LAT_BYTES // 4) + row * WORLD + i32_me,
-                                            mask=(lane == 63) & wrow, cache_modifier=SYS)
+                    if const_expr(not full):
+                        buffer_ops.buffer_store(ssq, lat, (LAT_BYTES // 4) + row * WORLD + i32_me,
+                                                mask=(lane == 63) & wrow, cache_modifier=SYS)
+                if const_expr(full):
+                    if (lane == 63) & (wave < RB):
+                        llvm.StoreOp(fx.as_ir_value(ssq), _lds_ptr(lds0 + wave * 4), alignment=4)
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 stamp(5)
-                if (lane < WORLD) & wrow:
+                if const_expr(full):
+                    fx.gpu.barrier()
+                    if wave == 0:
+                        sq = fx.Float32(llvm.load(T.f32, _lds_ptr(lds0 + (lane % 8 % RB) * 4), alignment=4))
+                        _store_pair(sel8(lane // 8, bs) + line_f2(rb, i32_me) + fx.Int64(lane % 8) * 8,
+                                    sq.bitcast(fx.Int32), e)
+                    if const_expr(mode == "ar"):
+                        if (lane < WORLD) & wrow:
+                            spin_load(mine + line_f2(rb, lane) + 4, e)
+                elif (lane < WORLD) & wrow:
                     send_done(row, e)
                     if const_expr(mode == "ar"):
                         spin_load(mine + F2 + (fx.Int64(row) * WORLD + fx.Int64(lane)) * 4, e)
@@ -322,7 +372,34 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                 eps = i32_eps.bitcast(fx.Float32)
                 zero = fx.Int32(i32_zero).bitcast(fx.Float32)
                 stamp(1, True)
-                if const_expr(mode == "fused"):
+                sql = lds + LDS - mpg * 16 * WORLD * 4  # full lines: the sums of squares [row][owner] of this group
+                if const_expr(full):
+                    f2l = at(mine + LF2, MAX_RB * WORLD * 64)
+                    nrows = ((i32_m - m0 < mpg * 16).select(i32_m - m0, fx.Int32(mpg * 16)))
+
+                    def poll_line():
+                        miss, got = fx.Int32(0), []
+                        for j in range_constexpr(mpg * 16 * WORLD // 64):
+                            idx = lane + 64 * j
+                            need = idx < nrows * WORLD
+                            r = m0 + idx // WORLD
+                            v = Vec(buffer_ops.buffer_load(f2l, ((r // RB) * WORLD + idx % WORLD) * 16 + (r % RB) * 2,
+                                                           vec_width=2, dtype=fx.Int32, mask=need, cache_modifier=SYS))
+                            miss = miss | (need & ((fx.Int32(v[1]) - e2) < 0)).select(fx.Int32(1), fx.Int32(0))
+                            got.append(fx.Int32(v[0]))
+                        return miss, Vec.from_elements(got, fx.Int32)
+
+                    if wave == 0:
+                        miss, sqv = poll_line()
+                        if const_expr(mode == "fused"):
+                            while miss != 0:
+                                fx.rocdl.s_sleep(1)
+                                llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+                                miss, sqv = poll_line()
+                        for j in range_constexpr(mpg * 16 * WORLD // 64):
+                            llvm.StoreOp(fx.as_ir_value(fx.Int32(sqv[j])), _lds_ptr(sql + (lane + 64 * j) * 4), alignment=4)
+                    fx.gpu.barrier()
+                elif const_expr(mode == "fused"):
                     # wave 0 loads this group's F2 (row, owner) flags together and re-reads them until all show this
                     # call's epoch, then the workgroup goes on
                     f2 = at(mine + F2, MAX_ROWS * WORLD * 4)
@@ -371,10 +448,16 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                 sub = tx // (mpg * 64)
                 trow = m0 + ((tx // 64) % mpg) * 16 + (tx % 16)
                 tcol = n0 + sub * 16 + ((tx % 64) // 16) * 4
-                sq0 = Vec(buffer_ops.buffer_load(ssr, trow * WORLD, vec_width=4, dtype=fx.Float32, mask=ep,
-                                                 cache_modifier=SYS))
-                sq1 = Vec(buffer_ops.buffer_load(ssr, trow * WORLD + 4, vec_width=4, dtype=fx.Float32, mask=ep,
-                                                 cache_modifier=SYS))
+                if const_expr(full):
+                    # (lanes outside the epilogue read a row of the group too and drop it)
+                    sqa = sql + (((tx // 64) % mpg) * 16 + tx % 16) * (WORLD * 4)
+                    sq0 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(sqa), alignment=16))
+                    sq1 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(sqa + 16), alignment=16))
+                else:
+                    sq0 = Vec(buffer_ops.buffer_load(ssr, trow * WORLD, vec_width=4, dtype=fx.Float32, mask=ep,
+                                                     cache_modifier=SYS))
+                    sq1 = Vec(buffer_ops.buffer_load(ssr, trow * WORLD + 4, vec_width=4, dtype=fx.Float32, mask=ep,
+                                                     cache_modifier=SYS))
                 sqs = [sq0[0], sq0[1], sq0[2], sq0[3], sq1[0], sq1[1], sq1[2], sq1[3]]
                 sh = Vec(buffer_ops.buffer_load(shr, trow * (i32_ssh // 2) + tcol // 2, vec_width=2, dtype=fx.Int32,
                                                 mask=ep))
