@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Eight-rank mailbox buffers and the entry of the all-reduce + AttnRes + RMSNorm kernel."""
 import ctypes
+import os
 
 import torch
 import torch.distributed as dist
@@ -10,10 +11,13 @@ from amd_kernels import warm_up
 from amd_kernels.common import hip_runtime as ops
 
 from . import kernel as K
+from . import two_groups as K2
 from .ipc import _f32_bits, _run_compiled, exchange
 from .kernel import BANK_ROWS, BUF_BYTES, H, MAX_ROWS, WORLD
 
 NAME = "norm/allreduce_attnres_rmsnorm_h7168_ranks8"
+# a row on two compute units (two_groups.py) for calls with a bank, reduce and the plain output; 0: one group a row
+TWO_GROUPS = os.environ.get("AMD_KERNELS_ATTNRES_TWO_GROUPS", "1") != "0"
 
 
 class _DevicePointer:
@@ -35,10 +39,15 @@ def _kernel(has_prefix, out_norm, has_bank=True, reduce=True, packed_out=False):
     return K.compile_allreduce_attnres_rmsnorm(has_prefix, out_norm, has_bank, reduce, packed_out)
 
 
+def _two_groups(bank, reduce, out_packed):
+    return TWO_GROUPS and bank is not None and bool(reduce) and not out_packed
+
+
 def _mode(comm, partial, prefix, bank, norm_weight, qk_weight, num_blocks, block_write_idx=-1, out_norm_weight=None,
           eps=1e-6, out_norm_eps=1e-6, reduce=True, out_packed=False):
     """What a call fixes about its kernel besides the row count (``amd_kernels.warm_up``)."""
-    return prefix is not None, out_norm_weight is not None, bank is not None, bool(reduce), bool(out_packed)
+    return (prefix is not None, out_norm_weight is not None, bank is not None, bool(reduce), bool(out_packed),
+            num_blocks if _two_groups(bank, reduce, out_packed) else None)  # the two-group kernel is one a bank depth
 
 
 def _sizes(mode):
@@ -90,6 +99,7 @@ class AttnResComm:
         torch.as_tensor(_DevicePointer(ptr, BUF_BYTES), device=device).fill_(255)
         self.buf_table = torch.tensor(self.bufs, dtype=torch.int64, device=device)
         self.counts = torch.zeros(MAX_ROWS, dtype=torch.int32, device=device)
+        self.pair = torch.full((K2.PAIR_BYTES,), 255, dtype=torch.uint8, device=device)  # EMPTY
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
@@ -123,8 +133,11 @@ class AttnResComm:
         out = torch.empty(((m + 15) // 16 * 16, H) if out_packed else x.shape, dtype=x.dtype, device=dev)
         pout = prefix if prefix is not None else torch.empty_like(x)
         has_prefix = prefix is not None
+        two = _two_groups(bank, reduce, out_packed)
+        exe = (K2.compile_two_groups(has_prefix, out_norm_weight is not None, num_blocks) if two else
+               _kernel(has_prefix, out_norm_weight is not None, bank is not None, reduce, bool(out_packed)))
         _run_compiled(
-            _kernel(has_prefix, out_norm_weight is not None, bank is not None, reduce, bool(out_packed)),
+            exe,
             m, self.rank, x.data_ptr(), self.buf_table.data_ptr(), self.counts.data_ptr(),
             prefix.data_ptr() if has_prefix else 0, prefix.stride(0) if has_prefix else 0,
             pout.data_ptr(), pout.stride(0), bank.data_ptr() if bank is not None else 0,
@@ -132,7 +145,8 @@ class AttnResComm:
             block_write_idx, norm_weight.data_ptr() if norm_weight is not None else 0,
             qk_weight.data_ptr() if qk_weight is not None else 0,
             out_norm_weight.data_ptr() if out_norm_weight is not None else 0, out.data_ptr(),
-            _f32_bits(eps), _f32_bits(out_norm_eps), torch.cuda.current_stream())
+            _f32_bits(eps), _f32_bits(out_norm_eps),
+            *((self.pair.data_ptr(), K2.grid_groups(m)) if two else ()), torch.cuda.current_stream())
         return out, pout
 
     def allreduce_attnres_rmsnorm(self, partial, prefix, bank, norm_weight, qk_weight, num_blocks,
