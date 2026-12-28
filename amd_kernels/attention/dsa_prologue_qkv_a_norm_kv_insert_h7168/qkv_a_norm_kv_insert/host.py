@@ -39,8 +39,8 @@ class IndexSide:
 
 
 @functools.cache
-def _get_kernel(insert: bool, index: bool):
-    return _kernel.compile_qkv_a_norm_kv_insert(insert, index)
+def _get_kernel(insert: bool, index: bool, page: int, record: int):
+    return _kernel.compile_qkv_a_norm_kv_insert(insert, index, page, record)
 
 
 def supports_qkv_a_norm_kv_insert(qkv_a: torch.Tensor, kv_cache: torch.Tensor | None) -> bool:
@@ -53,10 +53,9 @@ def supports_qkv_a_norm_kv_insert(qkv_a: torch.Tensor, kv_cache: torch.Tensor | 
     return (
         kv_cache.dim() == 3
         and kv_cache.dtype == torch.uint8
-        and kv_cache.shape[1] == 64
-        and kv_cache.shape[2] == _kernel.RECORD
+        and kv_cache.shape[2] in (_kernel.RECORD, _kernel.RECORD_E4M3)
         and kv_cache.stride(2) == 1
-        and kv_cache.stride(1) == _kernel.RECORD
+        and kv_cache.stride(1) == kv_cache.shape[2]
         and kv_cache.stride(0) % 16 == 0
     )
 
@@ -68,7 +67,7 @@ def _qkv_a_norm_kv_insert(
     eps: float,
     q_out: torch.Tensor,  # [n, 1536] bf16 contiguous
     kv_out: torch.Tensor,  # [n, 512] bf16 contiguous
-    kv_cache: torch.Tensor | None = None,  # uint8 [pages, 64, 656] fp8_ds_mla
+    kv_cache: torch.Tensor | None = None,  # uint8 [pages, any, 656 fp8_ds_mla / 576 e4m3]
     slot_mapping: torch.Tensor | None = None,  # int64 [<= n], < 0 skips the token
     index: "IndexSide | None" = None,
 ) -> None:
@@ -94,6 +93,7 @@ def _qkv_a_norm_kv_insert(
         cache_ptr, slot_ptr = kv_cache.data_ptr(), slot_mapping.data_ptr()
     else:
         n_slots = page_b = cache_ptr = slot_ptr = 0
+    page, record = kv_cache.shape[1:] if insert else (64, _kernel.RECORD)
     if index is not None:
         i_ptrs = (
             index.ln_weight.data_ptr(), index.ln_bias.data_ptr(), index.cache.data_ptr(),
@@ -110,7 +110,7 @@ def _qkv_a_norm_kv_insert(
     else:
         i_ptrs, i_args = (0, 0, 0, 0, 0), (0, 0, 0)
     _run_compiled(
-        _get_kernel(insert, index is not None),
+        _get_kernel(insert, index is not None, page, record),
         qkv_a.data_ptr(),
         q_norm_weight.data_ptr(),
         kv_norm_weight.data_ptr(),
@@ -121,7 +121,7 @@ def _qkv_a_norm_kv_insert(
         n,
         n_slots,
         qkv_a.stride(0),
-        _kernel.RECORD,
+        record,
         struct.unpack("<i", struct.pack("<f", eps))[0],
         page_b,
         *i_ptrs,
@@ -132,7 +132,8 @@ def _qkv_a_norm_kv_insert(
 
 def _mode(qkv_a, q_norm_weight, kv_norm_weight, eps, q_out, kv_out, kv_cache=None, slot_mapping=None, index=None):
     """What a call fixes about its kernel (``amd_kernels.warm_up``; the token count does not)."""
-    return (kv_cache is not None and slot_mapping is not None, index is not None)
+    insert = kv_cache is not None and slot_mapping is not None
+    return (insert, index is not None, *(kv_cache.shape[1:] if insert else (64, _kernel.RECORD)))
 
 
 def _inputs(mode, n, qkv_a, q_norm_weight, kv_norm_weight, eps, q_out, kv_out, kv_cache=None, slot_mapping=None,
