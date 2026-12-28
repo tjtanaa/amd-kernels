@@ -22,8 +22,11 @@ not overlap on a SIMD (1, 2 and 4 waves per SIMD), an independent ``v_fma_f32`` 
 467 / rows_per_cta per row for the page's loads and the pipeline fill; the kernel runs at that sum, not at the MFMA peak.
 """
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
 from flydsl.expr.primitive import range_constexpr
@@ -39,6 +42,7 @@ PAGE_SCALE_BYTES = 256
 MAX_OUT_BYTES = 0x7FFFFFF0
 VALU_PER_MFMA = 6  # epilogue VALU ops scheduled between two MFMAs (sweep: 6 > 8 > 10)
 MFMA_MASK, VALU_MASK = 0x008, 0x002
+ASM = os.environ.get("AMD_KERNELS_PREFILL_SCORE_ASM", "0") == "1"  # the former inline assembly of the epilogue
 
 
 def _permlane_swap(swap, x, y):
@@ -63,16 +67,37 @@ def _global_i32(addr, words, nontemporal=False):
     return fx.generic_load(ptr, dtype=fx.Vector[I, words], nontemporal=nontemporal).ir_value()
 
 
+def _con(op, *args):
+    """A constrained LLVM operation (nearest even, exceptions ignored). LLVM must assume that an assembly block writes half a
+    register and puts a wait before each reader (175 for the 448 FMAs of the loop); plain ``llvm.fma`` is paired into
+    ``v_pk_fma_f32``, which has no ``|x|`` and needs moves. This form is neither: the same instructions, 18 waits, same bits."""
+    i64 = ir.IntegerType.get_signless(64)
+    fn = getattr(llvm, "intr_experimental_constrained_" + op)
+    return F(fn(*[F(a).ir_value() for a in args], ir.IntegerAttr.get(i64, 1), ir.IntegerAttr.get(i64, 0)))
+
+
+def _abs(a):
+    return F(llvm.intr_fabs(F(a).ir_value()))
+
+
 def _add(a, b):
-    return _vop("v_add_f32 $0, $1, $2", a, b)
+    return _vop("v_add_f32 $0, $1, $2", a, b) if ASM else _con("fadd", a, b)
+
+
+def _mul(a, b):
+    return _vop("v_mul_f32 $0, $1, $2", a, b) if ASM else _con("fmul", a, b)
+
+
+def _mul_abs(a, b):
+    return _vop("v_mul_f32 $0, |$1|, $2", a, b) if ASM else _con("fmul", _abs(a), b)
 
 
 def _fma(a, b, c):
-    return _vop("v_fma_f32 $0, $1, $2, $3", a, b, c)
+    return _vop("v_fma_f32 $0, $1, $2, $3", a, b, c) if ASM else _con("fma", a, b, c)
 
 
 def _fma_abs(a, b, c):
-    return _vop("v_fma_f32 $0, |$1|, $2, $3", a, b, c)
+    return _vop("v_fma_f32 $0, |$1|, $2, $3", a, b, c) if ASM else _con("fma", _abs(a), b, c)
 
 
 @launcher
@@ -200,8 +225,8 @@ def compile_score_rows(rows_per_cta: int, waves: int, packed: bool = False):
                         for e in range_constexpr(4):
                             w = w_l[r][mi][e]
                             x = x4[e]
-                            lin = _vop("v_mul_f32 $0, $1, $2", x, w) if lin is None else _fma(x, w, lin)
-                            mag = _vop("v_mul_f32 $0, |$1|, $2", x, w) if mag is None else _fma_abs(x, w, mag)
+                            lin = _mul(x, w) if lin is None else _fma(x, w, lin)
+                            mag = _mul_abs(x, w) if mag is None else _fma_abs(x, w, mag)
                     tiles.append(_add(lin, mag))
                 x, y = _permlane_swap(rocdl.permlane32_swap, tiles[0], tiles[2])
                 low = _add(x, y)
