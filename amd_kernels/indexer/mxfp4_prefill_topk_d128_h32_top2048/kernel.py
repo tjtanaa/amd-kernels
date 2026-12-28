@@ -11,6 +11,7 @@ the waves' counts are exchanged through LDS once per chunk), then copies the lis
 ``retry``: a row whose count is outside [2048, CAP] is streamed again, up to twice, with a threshold re-ranked from the sample by
 the observed ratio and the counts of two more thresholds, which let a second failure continue with a threshold whose exact count
 lies in range. None of 9600 random rows retries; clustered data does more often.
+``repair.py`` replaces ``retry`` by default: one more read instead of up to two and the radix (host.py, ONE_RETRY).
 ``select.py`` takes the exact 2048th largest of each list and writes the positions; rows that all passes failed on are selected by
 an exact radix over the window.
 
@@ -232,7 +233,8 @@ def _thresholds(smem, tx, lane, wave, nt, keys, wts, t_mid, t_a, t_c, full=True)
 # K1: per-row thresholds
 # =====================================================================================================================
 @launcher
-def compile_threshold(NT=512):
+def compile_threshold(NT=512, loose=False):
+    """``loose`` also ranks the limits of TA and TC keys; else all three words are the middle one."""
     NW = NT // 64
 
     @fx.struct
@@ -264,7 +266,7 @@ def compile_threshold(NT=512):
         else:
             rsrc = buffer_ops.create_buffer_resource_from_addr(arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4)
             keys, wts = _sample_row(rsrc, row, ks, ke, ks_al, L, wave, g, l16, NW)
-            thr_mid, thr_a, thr_c = _thresholds(smem, tx, lane, wave, NT, keys, wts, I(TMID), I(TA), I(TC), False)
+            thr_mid, thr_a, thr_c = _thresholds(smem, tx, lane, wave, NT, keys, wts, I(TMID), I(TA), I(TC), loose)
             if tx == 0:
                 buffer_ops.buffer_store(fx.Vector.from_elements([thr_mid.bitcast(I), thr_a.bitcast(I), thr_c.bitcast(I), I(0)], dtype=I), meta_r, row * 4)
 

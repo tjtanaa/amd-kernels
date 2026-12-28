@@ -12,7 +12,8 @@ row stride is a multiple of 4 floats (the scorer's `pages * 64`), windows up to 
 Four launches, one workgroup per row, no host sync: `threshold` (a weighted sample of the window; windows of at most
 8192 keys skip it), `stream` (one nontemporal read of the window into an LDS candidate list), `retry` (rows whose count
 misses [2048, 8192]) and `select` (exact 2048th largest of each list, ordered compaction; a radix pass over the window for
-rows every pass failed on). Design: module docstrings of `kernel.py` and `select.py`.
+rows every pass failed on). `retry` reads such a row once more with a list that is cut to its exact best 2048 when full (`repair.py`);
+`AMD_KERNELS_PREFILL_TOPK_ONE_RETRY=0` restores up to two reads and then the radix. Design: module docstrings of the four files.
 
 ## Entry points
 
