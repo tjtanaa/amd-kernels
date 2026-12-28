@@ -6,7 +6,7 @@
 (`o_proj`, the MoE final reduce, the dense MLP): the all-reduce of the bf16 partial, the AttnRes block mix of the running
 prefix (`attn_res`) and the RMSNorm that follows, in one launch. Partial bf16 `[M, 7168]`, prefix bf16 `[M, 7168]`
 updated in place, bank bf16 `[M, <=8, 7168]` (row `block_write_idx` written when a block ends), weights bf16 `[7168]`,
-output bf16 `[M, 7168]`; M 1..256, one workgroup per row. `reference.py` is the contract: the eight partials are added
+output bf16 `[M, 7168]`; M 1..384, one workgroup per row. `reference.py` is the contract: the eight partials are added
 in rank order in fp32 and rounded once to bf16, the prefix add rounds to bf16, the mix and the norm are fp32 with one bf16
 rounding of the output. The prefix out and the bank row are bit for bit the reference, the output is within one bf16 ulp
 of the fp64 evaluation; deterministic, no atomic adds into outputs, no quantization (the consumers are bf16 GEMMs).

@@ -15,7 +15,7 @@ CASES = (
     (False, 5, -1, True),
     (True, 1, -1, True),
 )
-SERVED_ROWS = (1, 12, 24, 40, 65, 80, 128, 192, 256)
+SERVED_ROWS = (1, 12, 24, 40, 65, 80, 128, 192, 256, 288, 384)
 
 
 def rand(shape, seed, dev, scale=1.0):

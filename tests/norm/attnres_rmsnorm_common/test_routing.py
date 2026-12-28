@@ -76,7 +76,7 @@ def test_factory_key(gfx950, monkeypatch):
 
 def test_served_calls(gfx950, comm):
     r = N.allreduce_attnres_rmsnorm_blocker
-    for m in (1, 256):
+    for m in (1, 384):
         assert r(comm, **args(m)) is None
         assert r(comm, **{**args(m), "prefix": None}, block_write_idx=4, out_norm_weight=meta(7168)) is None
     assert r(comm, **{**args(), "bank": None}) is None
@@ -87,7 +87,7 @@ def test_reasons(gfx950, comm, monkeypatch):
     r = N.allreduce_attnres_rmsnorm_blocker
     want = "allreduce_attnres_rmsnorm: communicator built for hidden=7168, world=8, call is hidden=6144"
     assert r(comm, **args(h=6144)) == want
-    assert "257 rows (the kernel takes 1..256)" in r(comm, **args(257))
+    assert "385 rows (the kernel takes 1..384)" in r(comm, **args(385))
     assert "0 rows" in r(comm, **args(0))
     assert "partial must be" in r(comm, **{**args(), "partial": meta(12, 7168, dtype=torch.float32)})
     assert "prefix must be" in r(comm, **{**args(), "prefix": meta(12, 7170)[:, :7168]})

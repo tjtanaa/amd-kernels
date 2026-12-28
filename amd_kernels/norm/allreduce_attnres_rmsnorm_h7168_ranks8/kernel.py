@@ -23,6 +23,7 @@ prefix source is added: mix = (alpha * mixB + sp * u) / (alpha * denB + sp), and
 from three block sums (|u|^2, u . w1, u . mixB) and |mixB|^2.
 """
 import functools
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -45,7 +46,7 @@ POS = H // 8  # 16 B packs of a row
 SLICE_T = POS // WORLD  # packs of one rank's slice
 SLICE_B = H * 2 // WORLD
 ROW_B = H * 2
-MAX_ROWS = 256
+MAX_ROWS = int(os.environ.get("AMD_KERNELS_ATTNRES_AR_MAX_ROWS", "384"))  # 256: the build without the wider calls
 BANK_ROWS = 8
 LOG2E = 1.4426950408889634
 MAILBOX_SET = MAX_ROWS * WORLD * SLICE_B  # one phase, one parity: [row][source rank][slice]

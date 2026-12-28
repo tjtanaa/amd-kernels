@@ -35,7 +35,7 @@ def body(rank, errors):
     if type(comm) is not host.AttnResComm:
         errors.append(f"rank {rank}: factory built a {type(comm)}")
 
-    for m in (1, 256):
+    for m in (1, 384):
         for ci, (hp, nb, widx, on) in enumerate(CASES):
             for reduce in (True, False):
                 parts, prefix0, bank0, nw, qk, ow = make(m, m * 10 + ci, dev)
@@ -60,7 +60,7 @@ def body(rank, errors):
     msgs = []
     compile_watch.arm(msgs.append)
     late0 = compile_watch.late_compiles()
-    for m in (1, 12, 24, 40, 65, 80, 128, 192, 256):
+    for m in (1, 12, 24, 40, 65, 80, 128, 192, 256, 288, 384):
         parts, prefix0, bank0, nw, qk, ow = make(m, m, dev)
         comm.allreduce_attnres_rmsnorm(parts[rank], prefix0, bank0, nw, qk, 3, -1, ow)
     torch.cuda.synchronize()
