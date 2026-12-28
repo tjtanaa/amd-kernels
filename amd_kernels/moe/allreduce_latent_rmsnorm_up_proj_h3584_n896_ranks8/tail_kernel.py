@@ -343,6 +343,7 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                     send_done(row, e)
                     if const_expr(mode == "ar"):
                         spin_load(mine + F2 + (fx.Int64(row) * WORLD + fx.Int64(lane)) * 4, e)
+            fx.gpu.barrier()  # every wave has read the counter: a later one would wait for the next call's epoch
             buffer_ops.buffer_store(e, cr, rb, mask=tx == 0)
             stamp(6, True)
 
