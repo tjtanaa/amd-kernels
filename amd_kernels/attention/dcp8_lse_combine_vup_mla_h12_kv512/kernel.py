@@ -79,6 +79,7 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
     class Shared:
         red: fx.Array[fx.Int32, 4 * 16 * PADN, 16]
         valid: fx.Array[fx.Int32, NT]
+        seq: fx.Array[fx.Int32, 4]
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -116,12 +117,15 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
         lse_off = fx.Int64(WORLD) * fx.Int64(rows) * 256
 
         def read_seq():
-            return fx.Int32(
-                fx.rocdl.readfirstlane(
-                    T.i32,
-                    fx.Int32(buffer_ops.buffer_load(ctl, SEQ_WORD, vec_width=1, dtype=fx.Int32, cache_modifier=SYS)) + 1,
+            # one thread reads for the workgroup: the start word that thread 0 sends lets the counter move on, so a wave
+            # that read it for itself could still be about to, and would take the next call's slot
+            word = smem.seq.ptr
+            if tx == 0:
+                word[0] = (
+                    fx.Int32(buffer_ops.buffer_load(ctl, SEQ_WORD, vec_width=1, dtype=fx.Int32, cache_modifier=SYS)) + 1
                 )
-            )
+            fx.gpu.barrier()
+            return fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(word[0])))
 
         if bid < UNITS:
             idx = bid // 8
