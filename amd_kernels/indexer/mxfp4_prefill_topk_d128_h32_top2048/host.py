@@ -3,6 +3,7 @@
 """Entry point of the prefill indexer's top-2048 select: workspace and the four launches (kernel.py, contract in reference.py)."""
 
 import functools
+import os
 
 import torch
 
@@ -10,16 +11,20 @@ from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
 from . import kernel as _kernel
+from . import repair as _repair
 from . import select as _select
 
 TOPK = 2048
 CAP = _kernel.CAP
+# Rows whose first pass kept too few or too many keys: one more read (repair.py). 0: up to two reads, then a radix (kernel.py: retry).
+ONE_RETRY = os.environ.get("AMD_KERNELS_PREFILL_TOPK_ONE_RETRY", "1") != "0"
 _workspaces: dict = {}
 
 
 @functools.cache
 def _launchers():
-    return _kernel.compile_threshold(), _kernel.compile_stream(), _kernel.compile_retry(), _select.compile_select()
+    retry = _repair.compile_repair() if ONE_RETRY else _kernel.compile_retry()
+    return _kernel.compile_threshold(loose=ONE_RETRY), _kernel.compile_stream(), retry, _select.compile_select()
 
 
 def workspace_bytes(rows: int, width: int) -> int:
@@ -82,7 +87,8 @@ def topk_rows(logits: torch.Tensor, ks: torch.Tensor, ke: torch.Tensor, out: tor
     ptrs = (logits.data_ptr(), ks.data_ptr(), ke.data_ptr())
     _run_compiled(threshold, *ptrs, meta.data_ptr(), stride, rows, s)
     _run_compiled(stream, *ptrs, meta.data_ptr(), cnt.data_ptr(), cand.data_ptr(), stride, cstride, 0 if order is None else order.data_ptr(), rows, s)
-    _run_compiled(retry, *ptrs, cnt.data_ptr(), cand.data_ptr(), stride, cstride, rows, s)
+    first = (meta.data_ptr(),) if ONE_RETRY else ()
+    _run_compiled(retry, *ptrs, *first, cnt.data_ptr(), cand.data_ptr(), stride, cstride, rows, s)
     args = (*ptrs, cnt.data_ptr(), cand.data_ptr(), out.data_ptr(), stride, cstride, out.stride(0), rows, s)
     _run_compiled(select, *args)
     return out

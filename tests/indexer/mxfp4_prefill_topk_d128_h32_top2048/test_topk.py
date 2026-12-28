@@ -112,3 +112,26 @@ def test_matches_aiter_stable(kind):
     )  # fmt: skip
     stock = torch.where(stock >= 0, stock - ks[:, None], -1)
     assert torch.equal(run(logits, ks, ke), stock)
+
+
+@pytest.mark.parametrize("one_retry", [True, False])
+@pytest.mark.parametrize("kind", ["blocky", "zeros", "ties", "minus_inf"])
+def test_rows_that_miss_the_first_pass(kind, one_retry, monkeypatch):
+    """Both ways to repeat a row (``ONE_RETRY``) end in the reference's positions, and one read leaves no row to the radix."""
+    require_gfx950()
+    monkeypatch.setattr(host, "ONE_RETRY", one_retry)
+    host._launchers.cache_clear()
+    try:
+        logits = make_logits("gauss" if kind == "minus_inf" else kind, 24, 50000)
+        if kind == "ties":
+            logits = torch.round(logits)
+        if kind == "minus_inf":
+            logits[:, 2500:] = float("-inf")
+        ks, ke = make_windows(24, 50000, "causal")
+        got = run(logits, ks, ke)
+        assert torch.equal(got, reference.reference_topk(logits, ks, ke))
+        if one_retry:
+            count = host._workspace(logits.device, torch.cuda.current_stream(), 24, 50000)[4 * 24 : 5 * 24]
+            assert int(count.min()) >= 2048 and int(count.max()) <= host.CAP
+    finally:
+        host._launchers.cache_clear()
