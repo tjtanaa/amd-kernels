@@ -22,7 +22,7 @@ per workgroup (one word each, read at the start and written at the end by the sa
 fixed grid runs once per call and every rank makes the same calls, so all epochs equal the call count. No input address
 is exchanged: eager and graph calls are the same.
 
-With ``FULL_LINES`` (the default) F1 and F2 are one 64 B line a workgroup, source and hop instead of a word a row, and the
+With ``FULL_LINES`` (off by default) F1 and F2 are one 64 B line a workgroup, source and hop instead of a word a row, and the
 line of F2 carries the sums of squares: eight 8-byte pairs (``ssq`` of row j % RB, epoch), each stored at once, so a pair
 whose epoch is this call's holds this call's sum. A store that fills a part of a line that other ranks write too costs
 the link and the memory more than a full line does.
@@ -87,8 +87,8 @@ LF1 = INBOX + INBOX_BYTES  # full-line flags: [all-reduce workgroup][source], a 
 LF2 = LF1 + MAX_RB * WORLD * 64  # [all-reduce workgroup][owner], a 64 B line of eight (sum of squares, epoch) pairs
 BUF_BYTES = LF2 + MAX_RB * WORLD * 64
 # hand-offs in full 64 B lines, one a workgroup and hop, the sums of squares inside the second one;
-# AMD_KERNELS_LATENT_TAIL_FULL_LINES=0: a 4-byte word a row, hop and value
-FULL_LINES = os.environ.get("AMD_KERNELS_LATENT_TAIL_FULL_LINES", "1") != "0"
+# AMD_KERNELS_LATENT_TAIL_FULL_LINES=1: a line a workgroup and hop, not a 4-byte word a row, hop and value; not yet run on 8 cards
+FULL_LINES = os.environ.get("AMD_KERNELS_LATENT_TAIL_FULL_LINES", "0") != "0"
 LAT_BYTES = MAX_ROWS * K * 2
 SSQ_BYTES = MAX_ROWS * WORLD * 4
 LAT_ALLOC = LAT_BYTES + SSQ_BYTES  # the ``lat`` buffer: xn rows, then ssq[row][owner] fp32
