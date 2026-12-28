@@ -51,6 +51,40 @@ def test_matches_reference(n, page_stride):
     assert torch.equal(q, q2) and torch.equal(kv, kv2)
 
 
+@pytest.mark.parametrize("page", [128, 1280])
+@torch.inference_mode()
+def test_page_size(page):
+    """Contiguous pages of any size hold the same records at the same slots."""
+    require_gfx950()
+    gen = torch.Generator().manual_seed(page)
+    x, qw, kw = make(65, gen)
+    slots = owned_slots(65, 60, 40, gen, owned=3)
+    want = torch.zeros((40, 64, 656), dtype=torch.uint8, device="cuda")
+    got = torch.zeros((40 * 64 // page, page, 656), dtype=torch.uint8, device="cuda")
+    run(x, qw, kw, want, slots)
+    run(x, qw, kw, got, slots)
+    assert want.any() and torch.equal(got.view(-1, 656), want.view(-1, 656))
+
+
+@torch.inference_mode()
+def test_e4m3_records():
+    """576-byte records: the normed kv and k_pe as e4m3 at scale 1."""
+    require_gfx950()
+    gen = torch.Generator().manual_seed(5)
+    x, qw, kw = make(65, gen)
+    x[3, 2048:] = 1000.0  # saturates
+    slots = owned_slots(65, 60, 40, gen, owned=3)
+    cache = torch.full((2, 1280, 576), 7, dtype=torch.uint8, device="cuda")
+    _, kv = run(x, qw, kw, cache, slots)
+    own = (slots >= 0).nonzero().flatten()
+    want = torch.cat([kv, x[:, 2048:2112]], 1)[own].float().clamp(-448, 448).to(torch.float8_e4m3fn)
+    got = cache.view(-1, 576)[slots[own]].view(torch.float8_e4m3fn)
+    assert (got.float() - want.float()).abs().max() <= 32 and (got == want).float().mean() > 0.97
+    rest = torch.ones(2 * 1280, dtype=torch.bool, device="cuda")
+    rest[slots[own]] = False
+    assert (cache.view(-1, 576)[rest] == 7).all()
+
+
 @torch.inference_mode()
 def test_no_cache_and_padded_rows():
     require_gfx950()

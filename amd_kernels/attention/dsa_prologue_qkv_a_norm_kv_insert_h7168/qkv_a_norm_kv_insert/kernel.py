@@ -30,6 +30,7 @@ KV = 512
 PE = 64
 ROW = Q + KV + PE
 RECORD = 656
+RECORD_E4M3 = 576  # kv and k_pe as e4m3 at scale 1, no scale words
 D = 128
 HEADS = 32
 NT = 256  # waves 0-2: q columns 512 each, wave 3: kv
@@ -67,8 +68,19 @@ def _dot2_bf16(a, b, acc):
     )
 
 
-def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
-    name = "dsa_qkv_a_norm_kv_insert_h7168" + ("" if insert else "_noinsert") + ("_index" if index else "")
+def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False, page: int = 64, record: int = RECORD):
+    """``page``: tokens per block of the KV cache; ``record``: bytes per token, RECORD or RECORD_E4M3."""
+    e4m3 = record == RECORD_E4M3
+
+    def sat8(v):  # saturate at 448
+        return [-maxnum(-maxnum(e, fx.Float32(-448.0)), fx.Float32(-448.0)) for e in v]
+
+    def words8(v):
+        lo = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), v[0], v[1], False), v[2], v[3], True)
+        hi = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), v[4], v[5], False), v[6], v[7], True)
+        return Vec.from_elements([lo, hi], fx.Int32)
+
+    name = "dsa_qkv_a_norm_kv_insert_h7168" + ("" if insert else "_noinsert") + ("_index" if index else "") + (f"_p{page}" if page != 64 else "") + ("_e4m3" if e4m3 else "")
     nthreads = NT + (128 if index else 0)
 
     @flyc.kernel(name=name, known_block_size=[nthreads, 1, 1])
@@ -84,7 +96,7 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
         arg_kw: fx.Int64,  # [512] bf16
         arg_q: fx.Int64,  # q_out [n, 1536] bf16
         arg_kv: fx.Int64,  # kv_out [n, 512] bf16
-        arg_cache: fx.Int64,  # fp8_ds_mla pages, 64-token blocks of 656-byte records
+        arg_cache: fx.Int64,  # fp8_ds_mla pages, `page`-token blocks of 656-byte records
         arg_slot: fx.Int64,  # slots [nsl] i64, < 0 skips
         i32_wscale: fx.Int32,
         i32_nisl: fx.Int32,
@@ -153,22 +165,24 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
             )
             if const_expr(insert):
                 yb = bf16x8(Vec.from_elements(packed, fx.Int32))
-                amax = row_max(tree_absmax(yb))
-                s = maxnum(amax * f32(0x3B124925), f32(0x38D1B717))  # 1/448, 1e-4
-                scale, rescale = pow2_pair(pow2_exponent(s))
-                q8 = [v * rescale for v in yb]
-                lo = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), q8[0], q8[1], False), q8[2], q8[3], True)
-                hi = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), q8[4], q8[5], False), q8[6], q8[7], True)
+                if const_expr(not e4m3):
+                    amax = row_max(tree_absmax(yb))
+                    s = maxnum(amax * f32(0x3B124925), f32(0x38D1B717))  # 1/448, 1e-4
+                    scale, rescale = pow2_pair(pow2_exponent(s))
                 ok = (slot >= 0) & (row < i32_nsl) & is_kv
                 rec = (
                     arg_cache
-                    + fx.Int64(slot // 64) * i64_page_b
-                    + fx.Int64((slot % 64) * i32_tok_b)
+                    + fx.Int64(slot // page) * i64_page_b
+                    + fx.Int64((slot % page) * i32_tok_b)
                 )
-                cr = buffer_ops.create_buffer_resource_from_addr(rec, num_records_bytes=RECORD)
-                buffer_ops.buffer_store(Vec.from_elements([lo, hi], fx.Int32), cr, lane * 2, mask=ok)
-                buffer_ops.buffer_store(scale, cr, KV // 4 + lane // 16, mask=ok & ((lane % 16) == 0))
-                buffer_ops.buffer_store(pe, cr, (KV + 16) // 4 + lane * 4, mask=ok & (lane < 8))
+                cr = buffer_ops.create_buffer_resource_from_addr(rec, num_records_bytes=record)
+                if const_expr(e4m3):
+                    buffer_ops.buffer_store(words8(sat8(yb)), cr, lane * 2, mask=ok)
+                    buffer_ops.buffer_store(words8(sat8(bf16x8(Vec(pe)))), cr, KV // 4 + lane * 2, mask=ok & (lane < 8))
+                else:
+                    buffer_ops.buffer_store(words8([v * rescale for v in yb]), cr, lane * 2, mask=ok)
+                    buffer_ops.buffer_store(scale, cr, KV // 4 + lane // 16, mask=ok & ((lane % 16) == 0))
+                    buffer_ops.buffer_store(pe, cr, (KV + 16) // 4 + lane * 4, mask=ok & (lane < 8))
 
         if const_expr(index):
             if wave == 4:
