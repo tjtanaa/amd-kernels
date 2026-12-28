@@ -11,7 +11,7 @@ the head's K = 512, read W_UV^T once and the partial output one 16-token tile at
 prefetched);
 the waves' fp32 partial sums meet in LDS and are added in wave order, rounded to bf16 and stored with system-scope
 stores to the owner's slot, contiguous per (source, head, half). The workgroups of the first column half also store
-the masked LSE of their rows. After its last tile a workgroup waits for its stores, then stores ``seq`` into its own
+the masked LSE of their rows (``LSE_LINES``: 16 rows of a head in one 64 B line). After its last tile a workgroup waits for its stores, then stores ``seq`` into its own
 word of the owner's flag array (``flags[src][workgroup]``): no atomics.
 
 Combine workgroups (after the compute workgroups in the grid, so they never starve them): wait for the 8 x 24 flags,
@@ -23,6 +23,8 @@ after every peer's flags of the call in between, which it sets after its own pre
 
 Control block (int32 words): flags [0, 192), counter 700, start words 1024 + workgroup.
 """
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
@@ -46,6 +48,9 @@ ROWS_PER_WG = 16
 PREFETCH = 2
 MAX_TILES = NT // 16  # the row mask holds one word per thread
 LOG2E = 1.4426950408889634
+# the LSE pool in full 64 B lines, [source, head, row]; AMD_KERNELS_COMBINE_LSE_LINES=0: [row, head, source], a 4-byte
+# store of every value into a line that all eight ranks write
+LSE_LINES = os.environ.get("AMD_KERNELS_COMBINE_LSE_LINES", "1") != "0"
 
 
 def _ptr(elem, addr_i64, align):
@@ -68,12 +73,12 @@ def grid_of(m_tiles):
 
 
 @launcher
-def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
+def compile_combine(m_tiles: int, base_e: bool, gated: bool = False, lines: bool = LSE_LINES):
     """``m_tiles``: 16-token tiles of the padded token count. ``gated``: the output is ``bf16(bf16(combine) *
     sigmoid(gate))`` with a bf16 ``gate`` [T, 12 * 128]."""
     assert 1 <= m_tiles <= MAX_TILES
     base = grid_of(m_tiles) - 1
-    name = f"dcp8_lse_combine_vup_mla_h12_kv512_m{m_tiles}" + ("_e" if base_e else "_2") + ("_gate" if gated else "")
+    name = f"dcp8_lse_combine_vup_mla_h12_kv512_m{m_tiles}" + ("_e" if base_e else "_2") + ("_gate" if gated else "") + ("_ll" if lines else "")
 
     @fx.struct
     class Shared:
@@ -246,7 +251,9 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                     if (tx < 16) & (lt < i32_m):
                         bad = (lxs[p] != lxs[p]) | (lxs[p] == fx.Float32(float("inf"))) | (fx.Int32(smem.valid.ptr[lt]) == 0)
                         buffer_ops.buffer_store(
-                            bad.select(neg_inf, lxs[p]), lr, ((lt * HPR + j) * WORLD + i32_rank), cache_modifier=SYS
+                            bad.select(neg_inf, lxs[p]), lr,
+                            (i32_rank * (HPR * i32_mmax) + j * i32_mmax + lt) if lines else ((lt * HPR + j) * WORLD + i32_rank),
+                            cache_modifier=SYS
                         )
                 if const_expr(p + 1 < m_tiles):
                     fx.gpu.barrier()
@@ -327,11 +334,19 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                     )
                     for s_ in range_constexpr(WORLD)
                 ]
-                l4 = [
-                    Vec(buffer_ops.buffer_load(lr, row * WORLD + 4 * q, vec_width=4, dtype=fx.Float32, mask=ok, cache_modifier=SYS))
-                    for q in range_constexpr(2)
-                ]
-                ls = [fx.Float32(l4[s_ // 4][s_ % 4]) for s_ in range_constexpr(WORLD)]
+                if const_expr(lines):
+                    ls = [
+                        fx.Float32(buffer_ops.buffer_load(lr, (s_ * HPR + rj) * i32_mmax + rt, vec_width=1,
+                                                          dtype=fx.Float32, mask=ok, cache_modifier=SYS))
+                        for s_ in range_constexpr(WORLD)
+                    ]
+                else:
+                    l4 = [
+                        Vec(buffer_ops.buffer_load(lr, row * WORLD + 4 * q, vec_width=4, dtype=fx.Float32, mask=ok,
+                                                   cache_modifier=SYS))
+                        for q in range_constexpr(2)
+                    ]
+                    ls = [fx.Float32(l4[s_ // 4][s_ % 4]) for s_ in range_constexpr(WORLD)]
                 loads.append((row, ok, vs, ls, gvs[it] if const_expr(gated) else None))
             for row, ok, vs, ls, gv in loads:
                 m = ls[0]
