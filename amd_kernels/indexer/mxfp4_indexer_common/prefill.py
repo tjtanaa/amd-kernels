@@ -36,10 +36,12 @@ def _score_route(q_payload):
     return host
 
 
-def mxfp4_prefill_score(q_payload, q_scale, weights, key_payload, key_scale, ks, ke, out, weight_scale=1.0):
-    """The logits of every row's key window ``[ks, ke)`` into ``out`` (the routed package's ``score_rows``)."""
+def mxfp4_prefill_score(q_payload, q_scale, weights, key_payload, key_scale, ks, ke, out, weight_scale=1.0, *,
+                        packed=False):
+    """The logits of every row's key window ``[ks, ke)`` into ``out`` (the routed package's ``score_rows``). ``packed``:
+    a row's logits start at the first page of its window."""
     return _score_route(q_payload).score_rows(q_payload, q_scale, weights, key_payload, key_scale, ks, ke, out,
-                                              weight_scale)
+                                              weight_scale, **({"packed": True} if packed else {}))
 
 
 def mxfp4_prefill_score_shapes() -> frozenset:
@@ -48,7 +50,7 @@ def mxfp4_prefill_score_shapes() -> frozenset:
 
 
 def mxfp4_prefill_score_blocker(q_payload, q_scale, weights, key_payload, key_scale, ks, ke, out,
-                                weight_scale=1.0) -> str | None:
+                                weight_scale=1.0, *, packed=False) -> str | None:
     """None when ``mxfp4_prefill_score`` serves this call, else why not (host checks only)."""
     op = _SCORE_ROUTES.op
     if not routes.available():
@@ -73,7 +75,7 @@ def mxfp4_prefill_score_blocker(q_payload, q_scale, weights, key_payload, key_sc
         return f"{op}: ks and ke must be contiguous int32 [rows]"
     if out.dtype != torch.float32 or out.ndim != 2 or out.stride(1) != 1:
         return f"{op}: out must be fp32 [rows, width] with unit column stride"
-    if rows and (out.shape[0] != rows or out.shape[1] < key_payload.shape[0] * 64):
+    if rows and (out.shape[0] != rows or (not packed and out.shape[1] < key_payload.shape[0] * 64)):
         return f"{op}: out must be [rows, >= pages * 64]"
     if out.numel() * 4 > _score_max_out_bytes(key):
         return f"{op}: logits of {out.numel() * 4} bytes (the kernel takes <= {_score_max_out_bytes(key)})"
