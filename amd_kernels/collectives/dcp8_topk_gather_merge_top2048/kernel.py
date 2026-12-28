@@ -52,8 +52,12 @@ SPEC_E = 512
 FINE_SHIFT = 12
 # refine the first cut only below this many keys; AMD_KERNELS_TOPK_MERGE_FINE_CUT=0: never (the half-octave cut)
 FINE_MAX = 384 if os.environ.get("AMD_KERNELS_TOPK_MERGE_FINE_CUT", "1") != "0" else 0
-SPEC_ELEM_OFF = SPEC_OFF + 16
+# the keys start on a 64 B line of their own (32 full lines a peer); AMD_KERNELS_TOPK_MERGE_KEY_LINES=0: 16 B behind the
+# header, in its line, and one line cut between the two waves that store them
+SPEC_HEAD = 64 if os.environ.get("AMD_KERNELS_TOPK_MERGE_KEY_LINES", "1") != "0" else 16
+SPEC_ELEM_OFF = SPEC_OFF + SPEC_HEAD
 BAND_OFF = SPEC_OFF + 2176
+assert SPEC_HEAD + SPEC_E * 4 <= BAND_OFF - SPEC_OFF
 BAND_ELEM_OFF = BAND_OFF + 16
 REGION_BYTES = 12672
 SLOT_BYTES = MAX_ROWS * WORLD * REGION_BYTES
@@ -355,8 +359,8 @@ def compile_topk_gather_merge():
         kv = Vec.from_elements([s_spk[4 * (tid & 127) + i] for i in range_constexpr(4)], fx.Int32)
         hdr2 = Vec.from_elements([(cut << fx.Int32(10)) | (n_e + 1), ((s_acc[8] + 1) << fx.Int32(16)) | (tot_o + 1)], fx.Int32)
         for j in range_constexpr(1, WORLD):
-            dst = buffer_ops.create_buffer_resource_from_addr(peer_base[j - 1] + SPEC_OFF, num_records_bytes=16 + SPEC_E * 4)
-            buffer_ops.buffer_store(kv, dst, 16 + 16 * tid, mask=tid < SPEC_E // 4, cache_modifier=SYS, offset_is_bytes=True)
+            dst = buffer_ops.create_buffer_resource_from_addr(peer_base[j - 1] + SPEC_OFF, num_records_bytes=SPEC_HEAD + SPEC_E * 4)
+            buffer_ops.buffer_store(kv, dst, SPEC_HEAD + 16 * tid, mask=tid < SPEC_E // 4, cache_modifier=SYS, offset_is_bytes=True)
             buffer_ops.buffer_store(hdr2, dst, 0, mask=tid == 0, cache_modifier=SYS)
 
         ir_ = buffer_ops.create_buffer_resource_from_addr(arg_idx + fx.Int64(row * idx_stride) * 4, num_records_bytes=K * 4)
@@ -639,10 +643,10 @@ def compile_topk_gather_merge():
             if row == 0:
                 buffer_ops.buffer_store(fx.Int32(0), ip, 0)
         for j in range_constexpr(1, WORLD):
-            rrs = buffer_ops.create_buffer_resource_from_addr(own_pool + region0 + ((rank + j) % WORLD) * REGION_BYTES + SPEC_OFF, num_records_bytes=16 + SPEC_E * 4)
+            rrs = buffer_ops.create_buffer_resource_from_addr(own_pool + region0 + ((rank + j) % WORLD) * REGION_BYTES + SPEC_OFF, num_records_bytes=SPEC_HEAD + SPEC_E * 4)
             if tid == 0:
                 buffer_ops.buffer_store(Vec.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32), rrs, 0, cache_modifier=SYS)
-            buffer_ops.buffer_store(fx.Int32(0), rrs, 4 + tid, cache_modifier=SYS)
+            buffer_ops.buffer_store(fx.Int32(0), rrs, SPEC_HEAD // 4 + tid, cache_modifier=SYS)
         if s_acc[15] == 1:
             for j in range_constexpr(1, WORLD):
                 rrj = buffer_ops.create_buffer_resource_from_addr(own_pool + region0 + ((rank + j) % WORLD) * REGION_BYTES, num_records_bytes=HIST_BYTES)
