@@ -14,30 +14,33 @@ from . import kernel as _kernel
 ROWS_PER_CTA = 8
 WAVES = 4
 TARGET_CTAS = 1024  # four workgroups per CU: the key window is split until the grid fills the GPU
+PACKED_TARGET_CTAS = 2048  # windows of several requests differ: smaller shares balance them
 MIN_PAGES_PER_SPLIT = 16
 
 
 @functools.cache
-def _launcher():
-    return _kernel.compile_score_rows(ROWS_PER_CTA, WAVES)
+def _launcher(packed: bool = False):
+    return _kernel.compile_score_rows(ROWS_PER_CTA, WAVES, packed)
 
 
-def grid_for(rows: int, max_pages: int) -> tuple[int, int]:
+def grid_for(rows: int, max_pages: int, target: int = TARGET_CTAS) -> tuple[int, int]:
     """(row groups, key-window splits) of a call over ``rows`` rows whose widest window spans ``max_pages`` pages."""
     groups = -(-rows // ROWS_PER_CTA)
-    splits = max(1, min(TARGET_CTAS // groups, max_pages // MIN_PAGES_PER_SPLIT))
+    splits = max(1, min(target // groups, max_pages // MIN_PAGES_PER_SPLIT))
     return groups, splits
 
 
-def _mode(*args, **kwargs):
-    return ()
+def _mode(*args, packed=False, **kwargs):
+    return (packed,)
 
 
 def _sizes(mode):
     return (ROWS_PER_CTA,)
 
 
-def _warm_inputs(mode, n, q_payload, q_scale, weights, key_payload, key_scale, ks, ke, out, weight_scale=1.0):
+def _warm_inputs(
+    mode, n, q_payload, q_scale, weights, key_payload, key_scale, ks, ke, out, weight_scale=1.0, packed=False
+):
     dev = q_payload.device
     pages = 1
     return (
@@ -51,7 +54,7 @@ def _warm_inputs(mode, n, q_payload, q_scale, weights, key_payload, key_scale, k
             torch.full((n,), 64, dtype=torch.int32, device=dev),
             torch.zeros(n, pages * 64, dtype=torch.float32, device=dev),
         ),
-        {"weight_scale": weight_scale},
+        {"weight_scale": weight_scale, "packed": packed},
     )
 
 
@@ -66,22 +69,24 @@ def score_rows(
     ke: torch.Tensor,
     out: torch.Tensor,
     weight_scale: float = 1.0,
+    packed: bool = False,
 ) -> torch.Tensor:
     """Write the logits of every row's key window ``[ks, ke)`` into ``out`` ([rows, width] fp32); whole pages are stored, so
-    positions of the window's pages outside it are unspecified."""
+    positions of the window's pages outside it are unspecified. ``packed``: column 0 of a row is key
+    ``ks // 64 * 64``, and ``width`` (a multiple of 64) holds the pages of the longest window."""
     rows = q_payload.shape[0]
     pages = key_payload.shape[0]
     assert q_payload.shape[1:] == (32, 64) and q_payload.is_contiguous() and q_scale.is_contiguous()
     assert key_payload.shape[1:] == (1, 4, 64, 16) and key_payload.is_contiguous() and key_scale.is_contiguous()
     assert weights.dtype == torch.bfloat16 and weights.is_contiguous() and weights.shape == (rows, 32)
     assert ks.dtype == ke.dtype == torch.int32 and out.dtype == torch.float32 and out.stride(1) == 1
-    assert out.shape[0] == rows and out.shape[1] >= pages * 64 or rows == 0
+    assert out.shape[0] == rows and (packed or out.shape[1] >= pages * 64) or rows == 0
     assert out.numel() * 4 <= _kernel.MAX_OUT_BYTES, "logit tile above 2 GiB"
     if rows == 0:
         return out
-    groups, splits = grid_for(rows, pages)
+    groups, splits = grid_for(rows, out.shape[1] // 64, PACKED_TARGET_CTAS) if packed else grid_for(rows, pages)
     _run_compiled(
-        _launcher(),
+        _launcher(packed),
         q_payload.data_ptr(),
         q_scale.data_ptr(),
         weights.data_ptr(),

@@ -13,6 +13,8 @@ reduced across the lane groups together (``permlane32/16_swap``), so each lane e
 256 contiguous bytes per page. Rows are software-pipelined: the next row's MFMAs issue while this row's epilogue runs.
 
 Whole pages are stored: positions outside a row's window ``[ks, ke)`` inside the group's page range receive unspecified values.
+``packed`` stores only the pages of a row's own window, the first one at column 0: rows of many requests then need a pitch of
+the longest window and not of all keys.
 
 Limit (measured on MI355X, ``benchmarks/.../benchmark_score.py``): a wave's VALU and MFMA work do
 not overlap on a SIMD (1, 2 and 4 waves per SIMD), an independent ``v_fma_f32`` costs 2.3-2.5 cycles, ``v_max_f32`` 4, a
@@ -74,7 +76,7 @@ def _fma_abs(a, b, c):
 
 
 @launcher
-def compile_score_rows(rows_per_cta: int, waves: int):
+def compile_score_rows(rows_per_cta: int, waves: int, packed: bool = False):
     R = rows_per_cta
 
     @flyc.kernel(known_block_size=[waves * 64, 1, 1])
@@ -184,7 +186,11 @@ def compile_score_rows(rows_per_cta: int, waves: int):
                     accs.append(pair)
                 return accs
 
-            def epilogue_row(r, accs, key):
+            # packed: a row's logits start at the first page of its window, and only the pages of its window are stored
+            lo_page = [ksv[r] // 64 for r in range_constexpr(R)]
+            hi_page = [(kev[r] + 63) // 64 for r in range_constexpr(R)]
+
+            def epilogue_row(r, accs, key, page):
                 tiles = []
                 for nt in range_constexpr(4):
                     lin = None
@@ -202,7 +208,13 @@ def compile_score_rows(rows_per_cta: int, waves: int):
                 x, y = _permlane_swap(rocdl.permlane32_swap, tiles[1], tiles[3])
                 high = _add(x, y)
                 x, y = _permlane_swap(rocdl.permlane16_swap, low, high)
-                buffer_ops.buffer_store(_add(x, y), out_r, rowv[r] * i32_stride + key)
+                if packed:
+                    # a store past the buffer is dropped
+                    inside = (page >= lo_page[r]) & (page < hi_page[r])
+                    offset = inside.select(rowv[r] * i32_stride + key - 64 * lo_page[r], I(MAX_OUT_BYTES // 4 + 1))
+                    buffer_ops.buffer_store(_add(x, y), out_r, offset)
+                else:
+                    buffer_ops.buffer_store(_add(x, y), out_r, rowv[r] * i32_stride + key)
 
             def score_page(page, kv, kvs):
                 bfrags = []
@@ -214,7 +226,7 @@ def compile_score_rows(rows_per_cta: int, waves: int):
                 cur = mfma_row(0, bfrags, kvs)
                 for r in range_constexpr(R):
                     nxt = mfma_row(r + 1, bfrags, kvs) if r + 1 < R else None
-                    epilogue_row(r, cur, key)
+                    epilogue_row(r, cur, key, page)
                     if nxt is not None:
                         for _ in range_constexpr(8):
                             rocdl.sched_group_barrier(MFMA_MASK, 1, r)
