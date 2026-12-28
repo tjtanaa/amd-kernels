@@ -7,8 +7,10 @@
 One workgroup per row; every rank pushes, the receivers poll the pushed words themselves (no flags: a region is zero
 between uses and a pushed word is never zero). Each rank pushes to the seven peers (system-scope stores) one block of
 512 keys plus a header. The keys are those of its plane in the bins at or above a cut bin of the 10-bit histogram of
-the order key, the cut being the lowest bin whose cumulative count from the top stays within 512; the block is padded
-with an impossible key. The header carries the cut bin, the plane's count of real keys and of -inf keys.
+the order key, the cut being the lowest bin whose cumulative count from the top stays within 512, or, when that leaves
+the block under 384 keys (a bin is half an octave: close scores share one), the lowest such one of the 1024 sub-bins of
+the bin below it; the block is padded with an impossible key. The header carries the cut (the key's top 20 bits), the
+plane's count of real keys and of -inf keys.
 Every receiver takes the highest cut over the eight planes: above it all planes are complete, so a histogram of the
 received keys finds the bin B of the 2048th key when at least 2048 keys are above it, and two radix passes in LDS
 (11 + 11 bits) pick the exact threshold. Otherwise (a skewed row) a second exchange pushes the full histograms, and
@@ -26,6 +28,8 @@ Receivers zero what they read at the end of the call. The device counter is adva
 (ticket) after every workgroup has read it, so graph replays never reuse a host sequence. Waits are atomic loads (a
 plain-load wait loop is deleted by the compiler) and bounded by SPIN_LIMIT. Outputs use plain stores.
 """
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
@@ -45,6 +49,9 @@ HIST_SHIFT = 22
 HIST_BYTES = 2176
 SPEC_OFF = HIST_BYTES
 SPEC_E = 512
+FINE_SHIFT = 12
+# refine the first cut only below this many keys; AMD_KERNELS_TOPK_MERGE_FINE_CUT=0: never (the half-octave cut)
+FINE_MAX = 384 if os.environ.get("AMD_KERNELS_TOPK_MERGE_FINE_CUT", "1") != "0" else 0
 SPEC_ELEM_OFF = SPEC_OFF + 16
 BAND_OFF = SPEC_OFF + 2176
 BAND_ELEM_OFF = BAND_OFF + 16
@@ -115,6 +122,7 @@ def _make_storage():
     class Storage:
         hist: Array[Int32, NB + 64, 16]
         gh: Array[Int32, GHC * (NB + 64), 16]
+        fine: Array[Int32, NB + 64, 16]
         bins1: Array[Int32, 2048 + 64, 16]
         bins2: Array[Int32, 2048 + 64, 16]
         lst: Array[Int32, LIST_CAP, 16]
@@ -151,6 +159,7 @@ def compile_topk_gather_merge():
         storage = fx.SharedAllocator().allocate(_make_storage())
         s_hist = storage.hist.peek().view(fx.make_layout(NB + 64, 1))
         s_gh = storage.gh.peek().view(fx.make_layout(GHC * (NB + 64), 1))
+        s_fine = storage.fine.peek().view(fx.make_layout(NB + 64, 1))
         s_b1 = storage.bins1.peek().view(fx.make_layout(2048 + 64, 1))
         s_b2 = storage.bins2.peek().view(fx.make_layout(2048 + 64, 1))
         s_lst = storage.lst.peek().view(fx.make_layout(LIST_CAP, 1))
@@ -249,6 +258,7 @@ def compile_topk_gather_merge():
         for b in range_constexpr((NB + 64 + NT - 1) // NT):
             if tid + b * NT < NB + 64:
                 s_hist[tid + b * NT] = 0
+                s_fine[tid + b * NT] = 0
         for b in range_constexpr((GHC * (NB + 64) + NT - 1) // NT):
             if tid + b * NT < GHC * (NB + 64):
                 s_gh[tid + b * NT] = 0
@@ -288,9 +298,38 @@ def compile_topk_gather_merge():
             s_acc[9] = low_lo.select(2 * tid, 2 * tid + 1)
             s_acc[10] = low_lo.select(ge_lo, ge_hi)
         _barrier()
-        cut = s_acc[9]
-        n_e = s_acc[10]
-        hit_s = [real[i] & (bins_i[i] >= cut) for i in range_constexpr(EPT)]
+        cut0 = s_acc[9]
+        n_e0 = s_acc[10]
+        # bins are half an octave: when the one below the cut would overflow the block, cut inside it (10 more key bits)
+        fkey = [fx.Int32(fx.Uint32(u[i]) >> fx.Uint32(FINE_SHIFT)) for i in range_constexpr(EPT)]
+        if tid == 0:
+            s_acc[11] = cut0 << fx.Int32(10)
+            s_acc[12] = n_e0
+        if (cut0 > 0) & (n_e0 < FINE_MAX):
+            for i in range_constexpr(EPT):
+                lds_add(s_fine, (real[i] & (bins_i[i] == cut0 - 1)).select(fkey[i] & fx.Int32(NB - 1), fx.Int32(NB) + lane), fx.Int32(1))
+            _barrier()
+            d0 = s_fine[2 * tid]
+            d1 = s_fine[2 * tid + 1]
+            fsum = d0 + d1
+            fres, ftot = block_prefix(fsum, s_scan, 96)
+            fabove = n_e0 + ftot - fres - fsum
+            fhi = fabove + d1
+            flo = fhi + d0
+            fbel = s_fine[(2 * tid - 1) & 1023]
+            f_lo = (flo <= SPEC_E) & ((flo + fbel > SPEC_E) | (tid == 0))
+            f_hi = (fhi <= SPEC_E) & (flo > SPEC_E)
+            if f_lo | f_hi:
+                s_acc[11] = ((cut0 - 1) << fx.Int32(10)) + f_lo.select(2 * tid, 2 * tid + 1)
+                s_acc[12] = f_lo.select(flo, fhi)
+        _barrier()
+        cut = s_acc[11]
+        n_e = s_acc[12]
+        _barrier()
+        if tid == 0:
+            s_acc[11] = 0
+            s_acc[12] = 0
+        hit_s = [real[i] & (fkey[i] >= cut) for i in range_constexpr(EPT)]
         masks = [fx.Int64(fly_rocdl.ballot(T.i64, _unwrap(hit_s[i]))) for i in range_constexpr(EPT)]
         cnts_w = [fx.Int32(llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [_unwrap(masks[i])], [], [])) for i in range_constexpr(EPT)]
         old_s = fx.Int32(0)
@@ -314,7 +353,7 @@ def compile_topk_gather_merge():
                 spin0 = spin0 + 1
                 fly_rocdl.s_sleep(1)
         kv = Vec.from_elements([s_spk[4 * (tid & 127) + i] for i in range_constexpr(4)], fx.Int32)
-        hdr2 = Vec.from_elements([(cut << fx.Int32(16)) | (n_e + 1), ((s_acc[8] + 1) << fx.Int32(16)) | (tot_o + 1)], fx.Int32)
+        hdr2 = Vec.from_elements([(cut << fx.Int32(10)) | (n_e + 1), ((s_acc[8] + 1) << fx.Int32(16)) | (tot_o + 1)], fx.Int32)
         for j in range_constexpr(1, WORLD):
             dst = buffer_ops.create_buffer_resource_from_addr(peer_base[j - 1] + SPEC_OFF, num_records_bytes=16 + SPEC_E * 4)
             buffer_ops.buffer_store(kv, dst, 16 + 16 * tid, mask=tid < SPEC_E // 4, cache_modifier=SYS, offset_is_bytes=True)
@@ -364,7 +403,7 @@ def compile_topk_gather_merge():
         prior_ninf = fx.Int32(0)
         for j in range_constexpr(1, WORLD):
             h = s_acc[16 + j]
-            hc = h >> fx.Int32(16)
+            hc = fx.Int32(fx.Uint32(h) >> fx.Uint32(10))
             lob = (hc > lob).select(hc, lob)
             valid_t = valid_t + s_acc[47 + j]
             prior_ninf = prior_ninf + (rank + j >= WORLD).select(s_acc[39 + j], fx.Int32(0))
@@ -372,7 +411,7 @@ def compile_topk_gather_merge():
         oks = [se0[j - 1] != fx.Int32(-1) for j in range_constexpr(1, WORLD)] + [real[i] for i in range_constexpr(EPT)]
         for k in range_constexpr(len(keys)):
             bk = (keys[k] >> fx.Int32(HIST_SHIFT)) & fx.Int32(NB - 1)
-            hit = oks[k] & (bk >= lob)
+            hit = oks[k] & (fx.Int32(fx.Uint32(keys[k]) >> fx.Uint32(FINE_SHIFT)) >= lob)
             lds_add(s_gh, hit.select(bk, fx.Int32(NB) + lane) + (lane & fx.Int32(GHC - 1)) * (NB + 64), fx.Int32(1))
         _barrier()
         g0 = s_gh[2 * tid]
@@ -431,7 +470,7 @@ def compile_topk_gather_merge():
             _barrier()
         bsel = s_acc[3]
         rem0 = s_acc[4]
-        covered = bsel >= lob
+        covered = valid >= K
 
         if valid_t < K:
             if tid == 0:
