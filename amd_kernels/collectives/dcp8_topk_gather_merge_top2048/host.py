@@ -33,7 +33,7 @@ class TopkGatherMerge:
 
         scores fp32 [rows, 2048] (padding -inf) and local_idx int32 [rows, 2048] (-1 = none) are this rank's local
         top-2048; block_table int32 [rows, blocks] is each row's page table; out_slots int32 holds >= rows * 2048 and
-        out_indptr int32 >= rows + 1. All ranks call in the same order with the same rows (<= 256). The caller
+        out_indptr int32 >= rows + 1. All ranks call in the same order with the same rows (<= ``MAX_ROWS``). The caller
         supplies the outputs, so capture allocates nothing.
         """
         assert not self.closed

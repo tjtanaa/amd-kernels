@@ -4,7 +4,7 @@
 import torch
 
 K = 2048
-SERVED_ROWS = (1, 12, 24, 40, 65, 80, 128, 192, 256)
+SERVED_ROWS = (1, 12, 24, 40, 65, 80, 128, 192, 256, 288, 384)
 PAGE, STRIDE, BLOCKS = 64, 72, 64
 
 

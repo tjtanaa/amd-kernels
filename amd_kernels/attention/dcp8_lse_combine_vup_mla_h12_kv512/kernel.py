@@ -46,7 +46,9 @@ CTL_BYTES = 8192
 FLAG_WORD, SEQ_WORD, START_WORD = 0, 700, 1024
 ROWS_PER_WG = 16
 PREFETCH = 2
-MAX_TILES = NT // 16  # the row mask holds one word per thread
+MAX_TILES = int(os.environ.get("AMD_KERNELS_COMBINE_MAX_ROWS", "384")) // 16  # 256: the build without the wider calls
+assert MAX_TILES in (16, 24)
+MASK_WORDS = 2 * NT  # the row mask: two words per thread
 LOG2E = 1.4426950408889634
 # the LSE pool in full 64 B lines, [source, head, row]; AMD_KERNELS_COMBINE_LSE_LINES=0: [row, head, source], a 4-byte
 # store of every value into a line that all eight ranks write
@@ -83,7 +85,7 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False, lines: bool
     @fx.struct
     class Shared:
         red: fx.Array[fx.Int32, 4 * 16 * PADN, 16]
-        valid: fx.Array[fx.Int32, NT]
+        valid: fx.Array[fx.Int32, MASK_WORDS]
         seq: fx.Array[fx.Int32, 4]
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
@@ -241,12 +243,13 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False, lines: bool
                 if const_expr(p == 0):
                     if ns == 0:
                         end_row = (i32_nseq > 0).select(er, fx.Int32(0x7FFFFFFF))
-                        smem.valid.ptr[tx] = (tx < end_row).select(fx.Int32(1), fx.Int32(0))
+                        for k in range_constexpr(MASK_WORDS // NT if m_tiles * 16 > NT else 1):
+                            smem.valid.ptr[tx + k * NT] = (tx + k * NT < end_row).select(fx.Int32(1), fx.Int32(0))
                         fx.gpu.barrier()
                         if live & (l0 == 0):
                             rr = s0
                             while rr < e0:
-                                if rr < NT:
+                                if rr < MASK_WORDS:
                                     smem.valid.ptr[rr] = fx.Int32(0)
                                 rr = rr + 1
                         fx.gpu.barrier()

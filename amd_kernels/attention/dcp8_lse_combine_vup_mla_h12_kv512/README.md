@@ -3,7 +3,7 @@
 ## What it does
 
 Decode with DCP8 on 8 GPUs: every rank holds the partial latent attention output `x_r [T, >=96, 512]` (bf16) and the
-partial LSE `lse_r [T, >=96]` (fp32) of its KV shard for all 96 heads (T <= 256). One launch replaces vLLM's v_up-first
+partial LSE `lse_r [T, >=96]` (fp32) of its KV shard for all 96 heads (T <= 384). One launch replaces vLLM's v_up-first
 sequence (`dcp_vup_rs_combine`: Triton LSE mask, AITER LSE all-gather, batched `x @ W_UV` GEMM, Triton scale, AITER
 reduce-scatter) and returns this rank's heads 12 d .. 12 d + 11 as `out [T, 12, 128]` bf16, optionally multiplied by
 `sigmoid(gate)` (the DSA output gate, replacing `_gate_mul_kernel`).

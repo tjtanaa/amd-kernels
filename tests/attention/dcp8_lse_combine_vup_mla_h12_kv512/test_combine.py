@@ -9,7 +9,7 @@ import torch.distributed as dist
 from tests.multi_gpu8 import run_on_8_gpus
 
 W = 8
-TOKENS = ([1, 12, 16, 17, 24, 33, 40], [65, 80, 128, 129, 192], [193, 200, 240, 256])
+TOKENS = ([1, 12, 16, 17, 24, 33, 40], [65, 80, 128, 129, 192], [193, 200, 240, 256], [257, 320, 384])
 
 
 def make_inputs(t, step, dev, empty_ranks=(), pad_heads=96):

@@ -24,7 +24,7 @@ pushed words. Protocol and hazards: module docstring of `kernel.py`.
 - `TopkGatherMerge.__call__`: the op; the caller passes the outputs, so capture allocates nothing.
 - `TopkGatherMerge.close`: collective, after every graph using it is retired.
 
-All ranks call in the same order with the same row count (at most 256).
+All ranks call in the same order with the same row count (at most 384).
 
 ## Performance
 
@@ -49,6 +49,6 @@ chain (1.5 us) are serial.
 
 ```bash
 python3 -m pytest tests/collectives/dcp8_topk_gather_merge_top2048 -q     # 1 GPU (reference vs vLLM) + 8 GPUs
-# served row counts 1-256, random ties, all-equal rows, graph replay, bit-identical reruns
+# served row counts 1-384, random ties, all-equal rows, graph replay, bit-identical reruns
 python3 benchmarks/collectives/dcp8_topk_gather_merge_top2048/benchmark_gather_merge.py   # 8 GPUs, needs vLLM
 ```

@@ -252,8 +252,8 @@ def test_factory_reasons_past_the_key(monkeypatch, gpu_ok):
     assert "mode 'x'" in E.q_gather_comm_blocker(0, None, "cpu", "x", **ok)
     ok = dict(heads=96, v_head=128, kv_lora=512)
     assert E.lse_combine_comm_blocker(0, None, "cpu", **ok) is None
-    assert "max_tokens 257 (the kernel takes 1..256)" in E.lse_combine_comm_blocker(
-        0, None, "cpu", **ok, max_tokens=257)
+    assert "max_tokens 385 (the kernel takes 1..384)" in E.lse_combine_comm_blocker(
+        0, None, "cpu", **ok, max_tokens=385)
     monkeypatch.setattr(routes, "available", lambda: False)
     assert E.lse_combine_comm_blocker(0, None, "cpu", **ok) == "lse_combine_comm: needs gfx950 with FlyDSL"
 

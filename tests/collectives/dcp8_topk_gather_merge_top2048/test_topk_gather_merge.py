@@ -61,7 +61,7 @@ def run(rank, errors):
     import flydsl.compiler.jit_function as jf
 
     with patch.object(jf.MlirCompiler, "compile", side_effect=AssertionError("compile after warmup")):
-        for n, rows in enumerate((1, 12, 40, 65, 192, 256)):
+        for n, rows in enumerate((1, 12, 40, 65, 192, 256, 384)):
             check(rank, dev, comm, rows, n, ties=n % 2 == 0, graph=n % 2 == 1)
             check(rank, dev, comm, rows, 100 + n, ties=n % 2 == 1, graph=n % 2 == 0)
         check(rank, dev, comm, 24, 7, ties=False, graph=True)

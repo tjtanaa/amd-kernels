@@ -102,14 +102,14 @@ def test_call_reason_branches():
     a = call_args()
     assert host.topk_gather_merge_blocker(comm, **a) is None
     assert host.topk_gather_merge_blocker(comm, **call_args(rows=1)) is None
-    assert host.topk_gather_merge_blocker(comm, **call_args(rows=256)) is None
+    assert host.topk_gather_merge_blocker(comm, **call_args(rows=384)) is None
     z = lambda *s, dtype=torch.int32: torch.empty(*s, dtype=dtype, device="meta")  # noqa: E731
     cases = [
         (object(), a, "object is not a communicator of this entry"),
         (fake_comm(closed=True), a, "communicator closed"),
         (comm, call_args(topk=1024), f"communicator built for topk={K}, world=8, call is topk=1024"),
         (comm, {**a, "scores": z(12 * K, dtype=torch.float32)}, "call is topk=None"),
-        (comm, call_args(rows=257), "257 rows (the kernel takes 1..256)"),
+        (comm, call_args(rows=385), "385 rows (the kernel takes 1..384)"),
         (comm, call_args(rows=0), "0 rows"),
         (comm, {**a, "scores": z(12, K, dtype=torch.bfloat16)}, "scores must be fp32"),
         (comm, {**a, "scores": z(K, 12, dtype=torch.float32).t()}, "scores must be fp32"),

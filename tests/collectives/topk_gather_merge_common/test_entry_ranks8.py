@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Eight ranks: the communicator built through the entry gives every rank the same slots and indptr as one built
-from the shape package directly (and as ``reference.py``) at 1, 7, 64 and 256 rows, eager and in a graph captured
+from the shape package directly (and as ``reference.py``) at 1, 7, 64 and 384 rows, eager and in a graph captured
 with imports disabled; the reasons are None there and name the mismatch for another top-k or a foreign object."""
 
 from unittest.mock import patch
@@ -13,7 +13,7 @@ from amd_kernels.collectives.dcp8_topk_gather_merge_top2048.reference import ref
 from tests.collectives.dcp8_topk_gather_merge_top2048.workload import K, PAGE, STRIDE, make_block_table, make_plane
 from tests.multi_gpu8 import WORLD, run_on_8_gpus
 
-ROWS = (1, 7, 64, 256)
+ROWS = (1, 7, 64, 384)
 
 
 def worker(rank, errors):
