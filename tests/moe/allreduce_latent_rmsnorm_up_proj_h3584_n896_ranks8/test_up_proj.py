@@ -11,7 +11,7 @@ from amd_kernels.moe.allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8.referenc
 
 from .workload import K, N, rand
 
-ROWS = (1, 12, 16, 24, 40, 65, 80, 128, 192, 256)
+ROWS = (1, 12, 16, 24, 40, 65, 80, 128, 192, 256, 288, 384)
 
 
 def run(m, runs=3):

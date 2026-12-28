@@ -235,7 +235,7 @@ def comm():
 
 
 def test_latent_tail_routes_by_comm(gfx950, comm, monkeypatch):
-    for m in (1, 256):
+    for m in (1, 384):
         assert E.allreduce_latent_rmsnorm_up_proj_blocker(comm, **tail_args(m)) is None
     for m in (1, 64):
         assert E.allreduce_slots_rmsnorm_up_proj_blocker(
@@ -256,7 +256,7 @@ def test_latent_tail_reasons(gfx950, comm):
     r = E.allreduce_latent_rmsnorm_up_proj_blocker
     assert "communicator built for up_rows=896, latent=3584, world=8, call is up_rows=1024, latent=3584" in r(
         comm, **tail_args(n=1024))
-    assert "257 rows" in r(comm, **tail_args(257))
+    assert "385 rows" in r(comm, **tail_args(385))
     assert "0 rows" in r(comm, **tail_args(0))
     assert "communicator built for" in r(comm, **{**tail_args(), "partial": meta(12, 7168)})
     assert "bf16" in r(comm, **{**tail_args(), "norm_weight": meta(3584, dtype=f32)})

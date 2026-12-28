@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Rule 4 on 8 ranks: the entry's first call compiles every row-count variant in compile-only mode (no launch inside
-the warm-up), then every row count 1..256 compiles nothing."""
+the warm-up), then every row count 1..384 compiles nothing."""
 import torch
 import torch.distributed as dist
 
 from tests.multi_gpu8 import run_on_8_gpus
 from tests.moe.allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8.workload import K, N, rand
 
-WALK_ROWS = (1, 7, 16, 17, 33, 48, 65, 100, 129, 191, 192, 193, 256)
+WALK_ROWS = (1, 7, 16, 17, 33, 48, 65, 100, 129, 191, 192, 193, 256, 257, 384)
 SLOT_WALK_ROWS = (1, 7, 16, 17, 33, 48, 64)
 
 

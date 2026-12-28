@@ -2,7 +2,7 @@
 
 ## What it does
 The MoE-layer tail of a Kimi-K3.1 decode step on TP8, in one launch per layer: the all-reduce of the routed experts'
-latent partial (bf16 [M, 3584], 1..256 rows), `RMSNorm(3584)` of the reduced latent and the up projection of this
+latent partial (bf16 [M, 3584], 1..384 rows), `RMSNorm(3584)` of the reduced latent and the up projection of this
 rank's 896-column hidden shard (bf16 weight [896, 3584], `up_proj.weight[896 r : 896 (r + 1)]`):
 `out[M, 896] = shared[M, 896] + rmsnorm(sum_r latent_r) @ W^T`. `reference.py` is the contract: the eight partials
 are added in rank order in fp32 and rounded once to bf16, `xn = bf16(latent * w_norm)` feeds the GEMM, `1 / rms` is

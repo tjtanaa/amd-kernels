@@ -42,7 +42,7 @@ def body(rank, errors):
         rev = torch.randperm(cap, device=dev, generator=g)[: 16 * m].to(torch.int32)
         return slots, rev
 
-    for m in (1, 256):
+    for m in (1, 384):
         parts, nw, w, shared0 = make(m, 50 + m, dev, rank)
         a, b = shared0.clone(), shared0.clone()
         if E.allreduce_latent_rmsnorm_up_proj_blocker(comm, parts[rank], nw, w, a) is not None:
@@ -73,7 +73,7 @@ def body(rank, errors):
     msgs = []
     compile_watch.arm(msgs.append)
     late0 = compile_watch.late_compiles()
-    for m in (1, 12, 40, 64, 65, 80, 128, 192, 256):
+    for m in (1, 12, 40, 64, 65, 80, 128, 192, 256, 288, 384):
         parts, nw, w, shared0 = make(m, m, dev, rank)
         E.allreduce_latent_rmsnorm_up_proj(comm, parts[rank], nw, w, shared0)
     for m in (1, 16, 33, 64):

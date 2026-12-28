@@ -45,7 +45,7 @@ def _mode(comm, partial, norm_weight, up_weight, shared, out=None, eps=1e-6):
 
 def _sizes(mode):
     """Row counts that reach every (rows per tile group, rows per all-reduce workgroup) variant."""
-    return (64, 96, 128, 192, 256)
+    return tuple(m for m in (64, 96, 128, 192, 256, 384) if m <= MAX_ROWS)
 
 
 def _inputs(mode, n, comm, partial, norm_weight, up_weight, shared, out=None, eps=1e-6):

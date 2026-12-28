@@ -63,8 +63,9 @@ MAX_SLOT_ROWS = 64  # rows the slot-summing variant takes
 RB_MIN = 2  # rows per all-reduce workgroup of the smallest calls (one wave per row)
 SL = K // WORLD  # 448 columns of a slice
 PK = SL // 8  # 56 packs of 8 bf16 per row slice
-MAX_ROWS = 256
-MAX_RB = MAX_ROWS // RB_MIN  # all-reduce workgroup slots
+MAX_ROWS = int(os.environ.get("AMD_KERNELS_LATENT_TAIL_MAX_ROWS", "384"))  # 256: the build without the wider calls
+assert MAX_ROWS in (256, 384)
+MAX_RB = 128  # all-reduce workgroup slots (rows up to 64 go two to a workgroup, more rows four or eight)
 MAX_MT = MAX_ROWS // 16
 NTILES = N // 16  # 56 n tiles
 GROUPS = 4  # m groups (default)
@@ -79,7 +80,7 @@ HALF = KSTEPS // 2  # K steps staged at a time (two rounds per tile keep the wor
 HPK = PK // 2  # 28 packs
 XROW = HPK * 16 + 16  # LDS bytes of a staged half row slice: 29 packs of 16 B, so 16 rows hit 16 different bank groups
 LINE = 128
-F1 = 0  # F1 (row, source): MAX_ROWS x WORLD words
+F1 = 0  # F1 (row, source): MAX_ROWS x WORLD words, at most MAX_RB lines
 F2 = MAX_RB * LINE  # F2 (row, owner): MAX_ROWS x WORLD words
 INBOX = 2 * MAX_RB * LINE
 INBOX_BYTES = WORLD * MAX_ROWS * SL * 2
@@ -110,8 +111,9 @@ def nsub_of(mt: int, slots: bool = False) -> int:
 
 def groups_of(mt: int) -> int:
     """m groups of a call of ``mt`` 16-token tiles: an even count (the XCD mapping splits 28 n tiles x groups evenly over 8
-    XCDs), at most 8 (224 workgroups), so a workgroup reads few activation rows; the weights it needs are 2 x 114 KB."""
-    return 4 if mt <= 4 else 6 if mt <= 6 else 8
+    XCDs), at most 8 (224 workgroups), so a workgroup reads few activation rows; the weights it needs are 2 x 114 KB. Above 256 rows six
+    (168 workgroups): with eight, 33 to 48 active all-reduce workgroups and 224 others are more than the 256 CUs."""
+    return 4 if mt <= 4 else 6 if mt <= 6 or mt > 16 else 8
 
 
 def rb_of_slots(m: int) -> int:
