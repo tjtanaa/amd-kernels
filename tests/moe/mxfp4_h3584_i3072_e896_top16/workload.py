@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Served shapes, random checkpoint-layout weights and routing for the tests and benchmarks."""
+import dataclasses
+
 import torch
 
 from amd_kernels.moe.mxfp4_h3584_i3072_e896_top16.reference import E, H, I, TOPK
@@ -33,3 +35,18 @@ def make_routing(m, dist="uniform", seed=0, device="cuda"):
 def make_activation(m, seed=0, device="cuda"):
     g = torch.Generator(device=device).manual_seed(seed + 7 * m)
     return (torch.randn(m, H, device=device, generator=g) * 0.5).to(torch.bfloat16)
+
+
+def narrow_scales(w):
+    """The same weights with scales whose rows span at most 3 exponents, in aiter's shuffled layout (``pack_scales`` takes them)."""
+    g = torch.Generator(device=w.s13.device).manual_seed(5)
+
+    def scales(like, kblk):
+        groups = like.numel() // (kblk * 256)
+        r = lambda lo, hi, *s: torch.randint(lo, hi, s, dtype=torch.uint8, device=like.device, generator=g)
+        base = r(110, 122, groups, 1, 1, 16, 1, 2)
+        return (base + r(0, 4, groups, kblk, 4, 16, 2, 2)).view(like.shape)
+
+    s13, s2 = scales(w.s13, H // 256), scales(w.s2, 2)
+    s2.view(-1, 2, 64, 2, 2)[:, 1, :, 1] = 0  # the padding columns
+    return dataclasses.replace(w, s13=s13, s2=s2)

@@ -18,6 +18,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .common import E, H, I, cvt_fp4, e8m0_roundup, hold, lds_ptr, mfma, raw, situ
+from .scales2 import row_scales
 from .sync import READY_STRIDE, SC1, signal
 
 KS = H // 128  # 28 k128 steps
@@ -28,12 +29,12 @@ KBLK = H // 32 // 8  # 14 scale k-blocks of 8 k32
 
 
 @functools.cache
-def compile_gemm1_tile(*, kw=4, pf=3, bm=16, signal_ready=False):
+def compile_gemm1_tile(*, kw=4, pf=3, bm=16, signal_ready=False, scales2=False):
     """The tile function of GEMM1 (called inside a kernel with 256 threads) and its geometry.
 
     ``signal_ready``: store the rows write-through and count the tile in its m-block's ready counter (``ready``, the
     device address of the counters; ``READY_STRIDE`` bytes per block)."""
-    assert kw in (2, 4) and bm in (16, 32) and KS % kw == 0
+    assert kw in (2, 4) and bm in (16, 32) and KS % kw == 0 and (kw == 4 or not scales2)
     nw = 4 // kw
     tn = nw * 32
     kt = KS // kw
@@ -56,7 +57,7 @@ def compile_gemm1_tile(*, kw=4, pf=3, bm=16, signal_ready=False):
             sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=m * (H // 32))
             wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=W_EXPERT,
                                                    base_byte_offset=fx.Int64(expert) * W_EXPERT)
-            ws = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=E * GROUPS * KBLK * 256)
+            ws = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=E * GROUPS * (1024 if scales2 else KBLK * 256))
             qr = buffer_ops.create_buffer_resource(Q, max_size=False, num_records_bytes=rows * (I // 2))
             ss = buffer_ops.create_buffer_resource(S, max_size=False, num_records_bytes=rows * (I // 32))
             tok = [fx.Int32(IDS[mb * bm + mi * 16 + l16]) & 0xFFFFFF for mi in range_constexpr(mr)]
@@ -65,8 +66,13 @@ def compile_gemm1_tile(*, kw=4, pf=3, bm=16, signal_ready=False):
             # tile index of (ni, gate/up): gate ng * 2 + ni, up 24 + ng * 2 + ni
             wd = [[((gu * (I // 16) + ng * 2 + ni) * W_TILE + kk * 1024 + q16 * 256 + l16 * 16) // 4
                    for gu in range_constexpr(2)] for ni in range_constexpr(2)]
-            swd = [((expert * GROUPS + gu * (I // 32) + ng) * KBLK + kk // 2) * 64 + q16 * 16 + l16
-                   for gu in range_constexpr(2)]
+            if const_expr(scales2):  # one 16-byte load a lane holds every k-step and the two rows' bases
+                sc2 = [buffer_ops.buffer_load(ws, ((expert * GROUPS + gu * (I // 32) + ng) * 64 + lane) * 4, vec_width=4,
+                                              dtype=fx.Int32) for gu in range_constexpr(2)]
+                swd = None
+            else:
+                swd = [((expert * GROUPS + gu * (I // 32) + ng) * KBLK + kk // 2) * 64 + q16 * 16 + l16
+                       for gu in range_constexpr(2)]
 
             def load(k):
                 aa = [buffer_ops.buffer_load(ar, ad[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=k * kw * 64)
@@ -77,9 +83,10 @@ def compile_gemm1_tile(*, kw=4, pf=3, bm=16, signal_ready=False):
                 bb = [[buffer_ops.buffer_load(wr, wd[ni][gu], vec_width=4, dtype=fx.Int32,
                                              soffset_bytes=k * kw * 1024, cache_modifier=2)
                        for gu in range_constexpr(2)] for ni in range_constexpr(2)]
-                sb = [fx.Int32(buffer_ops.buffer_load(ws, swd[gu], vec_width=1, dtype=fx.Int32,
-                                                      soffset_bytes=k * (kw // 2) * 256)) >> ((kk % 2) * 16)
-                      for gu in range_constexpr(2)]
+                sb = None if scales2 else [
+                    fx.Int32(buffer_ops.buffer_load(ws, swd[gu], vec_width=1, dtype=fx.Int32,
+                                                    soffset_bytes=k * (kw // 2) * 256)) >> ((kk % 2) * 16)
+                    for gu in range_constexpr(2)]
                 return aa, sa, bb, sb
 
             acc = [[[None] * 2 for _ in range(2)] for _ in range(mr)]
@@ -88,6 +95,8 @@ def compile_gemm1_tile(*, kw=4, pf=3, bm=16, signal_ready=False):
                 if const_expr(k + pf < kt):
                     ring.append(load(k + pf))
                 aa, sa, bb, sb = ring.pop(0)
+                if const_expr(scales2):  # k128 step s = kk + 4 k: nibble s % 8 of dword s // 8
+                    sb = [row_scales(sc2[gu][k // 2], (kk + 4 * (k % 2)) * 4, sc2[gu][3]) for gu in range_constexpr(2)]
                 for mi in range_constexpr(mr):
                     for ni in range_constexpr(2):
                         for gu in range_constexpr(2):

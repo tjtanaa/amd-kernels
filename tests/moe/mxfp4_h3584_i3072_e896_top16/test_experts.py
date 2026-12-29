@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The routed experts vs the torch reference (``reference.py``) and vs aiter's a4w4 SiTUv2 ``fused_moe``, every served M."""
+import dataclasses
 import os
 
 import pytest
@@ -11,7 +12,7 @@ os.environ.setdefault("AITER_SITUV2_A4W4", "1")
 from amd_kernels.moe.mxfp4_h3584_i3072_e896_top16 import MoeWeights, moe_sort, mxfp4_moe, mxfp4_moe_experts, quantize_activations
 from amd_kernels.moe.mxfp4_h3584_i3072_e896_top16 import reference as R
 
-from .workload import SERVED_M, make_activation, make_checkpoint, make_routing
+from .workload import SERVED_M, make_activation, make_checkpoint, make_routing, narrow_scales
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 REF_M = [1, 12, 40, 65]
@@ -119,3 +120,22 @@ def test_slots_export(weights):
     for k in range(1, 16):
         acc = acc + rows[:, k]
     assert torch.equal(acc.to(torch.bfloat16), out)
+
+
+@pytest.mark.parametrize("down", [False, True])
+@pytest.mark.parametrize("m", [1, 24, 65, 192])
+def test_two_bit_scales_change_no_bit(m, down, weights):
+    stock = narrow_scales(weights)
+    packed = dataclasses.replace(stock)
+    assert packed.pack_scales(down=down)
+    codes, scales = quantize_activations(make_activation(m, seed=4))
+    sort = moe_sort(*make_routing(m, "zipf"))
+    a = mxfp4_moe_experts(codes, scales, stock, sort)
+    assert torch.equal(a.view(torch.int16), mxfp4_moe_experts(codes, scales, packed, sort).view(torch.int16))
+
+
+def test_two_bit_scales_refuse_a_wide_row(weights):
+    w = narrow_scales(weights)
+    w.s13.view(-1)[7] = 90
+    assert not w.pack_scales()
+    assert w.p13 is None and w.p2 is None

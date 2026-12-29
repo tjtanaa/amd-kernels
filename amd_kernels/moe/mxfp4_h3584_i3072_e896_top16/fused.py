@@ -15,12 +15,13 @@ from .gemm2 import NB1, compile_gemm2_tile
 
 @functools.cache
 @launcher
-def compile_fused(*, kw=4, pf1=3, tn2=256, bm=16, name_suffix=""):
-    t1, nb1 = compile_gemm1_tile(kw=kw, pf=pf1, bm=bm, signal_ready=True)
+def compile_fused(*, kw=4, pf1=3, tn2=256, bm=16, scales2=0, name_suffix=""):
+    # scales2: weights whose block scales come in 2 bits (``scales2.py``): 1 = gate and up, 2 = down, 3 = both
+    t1, nb1 = compile_gemm1_tile(kw=kw, pf=pf1, bm=bm, signal_ready=True, scales2=bool(scales2 & 1))
     assert nb1 == NB1 or kw != 4
-    t2, nb2 = compile_gemm2_tile(tn=tn2, bm=bm, wait_for=nb1)
+    t2, nb2 = compile_gemm2_tile(tn=tn2, bm=bm, wait_for=nb1, scales2=bool(scales2 & 2))
     mr = bm // 16
-    name = f"moe_experts_a4w4_situv2_h{H}_i{I}_top{TOPK}_bm{bm}_kw{kw}_pf{pf1}_tn{tn2}{name_suffix}"
+    name = f"moe_experts_a4w4_situv2_h{H}_i{I}_top{TOPK}_bm{bm}_kw{kw}_pf{pf1}_tn{tn2}{f'_s{scales2}' if scales2 else ''}{name_suffix}"
 
     @fx.struct
     class Shared:
