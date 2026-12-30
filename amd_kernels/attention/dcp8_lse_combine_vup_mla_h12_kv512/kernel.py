@@ -23,6 +23,8 @@ after every peer's flags of the call in between, which it sets after its own pre
 
 Control block (int32 words): flags [0, 192), counter 700, start words 1024 + workgroup.
 """
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
@@ -44,7 +46,9 @@ CTL_BYTES = 8192
 FLAG_WORD, SEQ_WORD, START_WORD = 0, 700, 1024
 ROWS_PER_WG = 16
 PREFETCH = 2
-MAX_TILES = NT // 16  # the row mask holds one word per thread
+MAX_TILES = int(os.environ.get("AMD_KERNELS_COMBINE_MAX_ROWS", "384")) // 16  # 256: the build without the wider calls
+assert MAX_TILES in (16, 24)
+MASK_WORDS = 2 * NT  # the row mask: two words per thread
 LOG2E = 1.4426950408889634
 
 
@@ -78,7 +82,8 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
     @fx.struct
     class Shared:
         red: fx.Array[fx.Int32, 4 * 16 * PADN, 16]
-        valid: fx.Array[fx.Int32, NT]
+        valid: fx.Array[fx.Int32, MASK_WORDS]
+        seq: fx.Array[fx.Int32, 4]
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -116,12 +121,15 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
         lse_off = fx.Int64(WORLD) * fx.Int64(rows) * 256
 
         def read_seq():
-            return fx.Int32(
-                fx.rocdl.readfirstlane(
-                    T.i32,
-                    fx.Int32(buffer_ops.buffer_load(ctl, SEQ_WORD, vec_width=1, dtype=fx.Int32, cache_modifier=SYS)) + 1,
+            # one thread reads for the workgroup: the start word that thread 0 sends lets the counter move on, so a wave
+            # that read it for itself could still be about to, and would take the next call's slot
+            word = smem.seq.ptr
+            if tx == 0:
+                word[0] = (
+                    fx.Int32(buffer_ops.buffer_load(ctl, SEQ_WORD, vec_width=1, dtype=fx.Int32, cache_modifier=SYS)) + 1
                 )
-            )
+            fx.gpu.barrier()
+            return fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(word[0])))
 
         if bid < UNITS:
             idx = bid // 8
@@ -232,12 +240,13 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                 if const_expr(p == 0):
                     if ns == 0:
                         end_row = (i32_nseq > 0).select(er, fx.Int32(0x7FFFFFFF))
-                        smem.valid.ptr[tx] = (tx < end_row).select(fx.Int32(1), fx.Int32(0))
+                        for k in range_constexpr(MASK_WORDS // NT if m_tiles * 16 > NT else 1):
+                            smem.valid.ptr[tx + k * NT] = (tx + k * NT < end_row).select(fx.Int32(1), fx.Int32(0))
                         fx.gpu.barrier()
                         if live & (l0 == 0):
                             rr = s0
                             while rr < e0:
-                                if rr < NT:
+                                if rr < MASK_WORDS:
                                     smem.valid.ptr[rr] = fx.Int32(0)
                                 rr = rr + 1
                         fx.gpu.barrier()

@@ -18,6 +18,7 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from .common import E, H, I, hold, mfma
+from .scales2 import row_scales
 from .sync import READY_STRIDE, poll_first, wait_count
 
 KS = I // 128  # 3 k128 steps
@@ -28,7 +29,7 @@ NB1 = 12  # GEMM1 tiles per m-block (kw 4): the ready count a GEMM2 tile waits f
 
 
 @functools.cache
-def compile_gemm2_tile(*, tn=256, bm=16, pf=3, wait_for=0):
+def compile_gemm2_tile(*, tn=256, bm=16, pf=3, wait_for=0, scales2=False):
     """The tile function of GEMM2 (256 threads) and its column-tile count.
 
     ``wait_for`` > 0: the tile first streams its weights, then waits until ``ready`` (counters, ``READY_STRIDE`` bytes
@@ -50,12 +51,12 @@ def compile_gemm2_tile(*, tn=256, bm=16, pf=3, wait_for=0):
             sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=rows * (I // 32))
             wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=W_EXPERT,
                                                    base_byte_offset=fx.Int64(expert) * W_EXPERT)
-            sw = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=E * (H // 32) * KBLK * 256)
+            sw = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=E * (H // 32) * (1 if scales2 else KBLK) * 256)
             slr = buffer_ops.create_buffer_resource(SL, max_size=False, num_records_bytes=rows * H * 2)
             ad = [((mb * bm + mi * 16 + l16) * (I // 2) + q16 * 16) // 4 for mi in range_constexpr(mr)]
             sd = [(mb * bm + mi * 16 + l16) * (I // 32) // 4 for mi in range_constexpr(mr)]
             wd = [((nb * (tn // 16) + wave * ni + j) * W_TILE + q16 * 256 + l16 * 16) // 4 for j in range_constexpr(ni)]
-            swd = [((expert * (H // 32) + (nb * (tn // 16) + wave * ni + j) // 2) * KBLK) * 64 + q16 * 16 + l16
+            swd = [((expert * (H // 32) + (nb * (tn // 16) + wave * ni + j) // 2) * (1 if scales2 else KBLK)) * 64 + q16 * 16 + l16
                    for j in range_constexpr(ni)]
             pk_ids = [fx.Int32(IDS[mb * bm + mi * 16 + l16]) for mi in range_constexpr(mr)]
             pk_w = [fx.Float32(WT[mb * bm + mi * 16 + l16]) for mi in range_constexpr(mr)]
@@ -66,7 +67,11 @@ def compile_gemm2_tile(*, tn=256, bm=16, pf=3, wait_for=0):
 
             # one dword per (n32 group, k-block) serves two n16 tiles and two k steps
             sbd = [[buffer_ops.buffer_load(sw, swd[2 * gi], vec_width=1, dtype=fx.Int32, soffset_bytes=kb * 256)
-                    for kb in range_constexpr(2)] for gi in range_constexpr(ni // 2)]
+                    for kb in range_constexpr(1 if scales2 else 2)] for gi in range_constexpr(ni // 2)]
+
+            def weight_scale(j, k):  # (register, byte) of n16 tile j at k-step k
+                s = sbd[j // 2]
+                return (row_scales(s[0], 4 * k, s[0]), j % 2) if scales2 else (s[k // 2], (k % 2) * 2 + j % 2)
 
             def load_a(k):
                 aa = [buffer_ops.buffer_load(ar, ad[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64)
@@ -86,8 +91,8 @@ def compile_gemm2_tile(*, tn=256, bm=16, pf=3, wait_for=0):
                 for k in range_constexpr(KS):
                     for mi in range_constexpr(mr):
                         for j in range_constexpr(ni):
-                            acc[mi][j] = mfma(al[k][0][mi], wl[k][j], acc[mi][j], al[k][1][mi], sbd[j // 2][k // 2],
-                                              (k % 2) * 2 + j % 2, True)
+                            ws2, b2 = weight_scale(j, k)
+                            acc[mi][j] = mfma(al[k][0][mi], wl[k][j], acc[mi][j], al[k][1][mi], ws2, b2, True)
             else:
                 ring = [(load_a(k), load_w(k)) for k in range_constexpr(min(pf, KS))]
                 for k in range_constexpr(KS):
@@ -96,8 +101,8 @@ def compile_gemm2_tile(*, tn=256, bm=16, pf=3, wait_for=0):
                     (aa, sa), bb = ring.pop(0)
                     for mi in range_constexpr(mr):
                         for j in range_constexpr(ni):
-                            acc[mi][j] = mfma(aa[mi], bb[j], acc[mi][j], sa[mi], sbd[j // 2][k // 2],
-                                              (k % 2) * 2 + j % 2, True)
+                            ws2, b2 = weight_scale(j, k)
+                            acc[mi][j] = mfma(aa[mi], bb[j], acc[mi][j], sa[mi], ws2, b2, True)
             flat = hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
             for mi in range_constexpr(mr):
                 token = pk_ids[mi] & 0xFFFFFF

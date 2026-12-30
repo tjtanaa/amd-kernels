@@ -14,6 +14,7 @@ from .gemm1 import compile_gemm1
 from .gemm2 import compile_gemm2
 from .quant import compile_quant
 from .reduce import compile_reduce
+from .scales2 import pack_scales2
 
 MAX_M = 192
 BM = 16
@@ -36,6 +37,18 @@ class MoeWeights:
     s13: torch.Tensor
     w2: torch.Tensor
     s2: torch.Tensor
+    # the same scales in 2 bits (``scales2.py``) for the fused kernel; None: it reads s13 / s2
+    p13: torch.Tensor | None = None
+    p2: torch.Tensor | None = None
+
+    def pack_scales(self, down: bool = True) -> bool:
+        """Add the 2-bit scales (24.6 KB an expert for gate and up, 28.7 for down). False: a row spans more than 3
+        exponents, nothing changes. Call it before graph capture."""
+        packed = pack_scales2(self.s13, self.s2)
+        if packed is None:
+            return False
+        self.p13, self.p2 = packed[0], packed[1] if down else None
+        return True
 
     @classmethod
     def from_checkpoint(cls, w13, s13, w2, s2) -> "MoeWeights":
@@ -137,7 +150,11 @@ def _experts(x_codes: torch.Tensor, x_scales: torch.Tensor, weights: MoeWeights,
     xq, xs = x_codes.view(torch.uint8).view(-1), x_scales.view(torch.uint8).view(-1)
     ids, wt, eids, nv = sort.sorted_token_ids, sort.sorted_weights, sort.sorted_expert_ids, sort.num_valid_ids
     if fused:
-        _run(compile_fused(), xq, xs, weights.w13.view(-1), weights.s13.view(-1), weights.w2.view(-1), weights.s2.view(-1),
+        packed = (weights.p13 is not None) + 2 * (weights.p2 is not None)
+        s13 = weights.s13 if weights.p13 is None else weights.p13
+        s2 = weights.s2 if weights.p2 is None else weights.p2
+        _run(compile_fused(scales2=packed) if packed else compile_fused(), xq, xs, weights.w13.view(-1), s13.view(-1),
+             weights.w2.view(-1), s2.view(-1),
              ws["q"].view(-1), ws["qs"].view(-1), ws["slots"].view(-1), ids, wt, eids, nv, m, cap,
              ws["ready"].data_ptr(), stream)
     else:
@@ -164,7 +181,7 @@ def _quantize(x: torch.Tensor, codes: torch.Tensor | None = None, scales: torch.
 
 
 def _mode(x_codes, x_scales, weights, sort, out=None, *, fused=True, reduce=True):
-    return (bool(fused), bool(reduce))
+    return bool(fused), bool(reduce), weights.p13 is not None, weights.p2 is not None
 
 
 def _inputs(mode, n, x_codes, x_scales, weights, sort, out=None, *, fused=True, reduce=True):

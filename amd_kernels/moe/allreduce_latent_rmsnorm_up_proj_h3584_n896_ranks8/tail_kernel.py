@@ -36,6 +36,8 @@ every call (slots beyond the call's tiles only advance their epoch word), which 
 Modes: ``fused`` (above), ``ar`` (only the all-reduce, waiting for its flags) and ``up`` (only the up projection on a
 ``lat`` filled by an earlier launch).
 """
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
@@ -56,8 +58,9 @@ MAX_SLOT_ROWS = 64  # rows the slot-summing variant takes
 RB_MIN = 2  # rows per all-reduce workgroup of the smallest calls (one wave per row)
 SL = K // WORLD  # 448 columns of a slice
 PK = SL // 8  # 56 packs of 8 bf16 per row slice
-MAX_ROWS = 256
-MAX_RB = MAX_ROWS // RB_MIN  # all-reduce workgroup slots
+MAX_ROWS = int(os.environ.get("AMD_KERNELS_LATENT_TAIL_MAX_ROWS", "384"))  # 256: the build without the wider calls
+assert MAX_ROWS in (256, 384)
+MAX_RB = 128  # all-reduce workgroup slots (rows up to 64 go two to a workgroup, more rows four or eight)
 MAX_MT = MAX_ROWS // 16
 NTILES = N // 16  # 56 n tiles
 GROUPS = 4  # m groups (default)
@@ -99,7 +102,7 @@ def nsub_of(mt: int, slots: bool = False) -> int:
 def groups_of(mt: int) -> int:
     """m groups of a call of ``mt`` 16-token tiles: an even count (the XCD mapping splits 28 n tiles x groups evenly over 8
     XCDs), at most 8 (224 workgroups), so a workgroup reads few activation rows; the weights it needs are 2 x 114 KB."""
-    return 4 if mt <= 4 else 6 if mt <= 6 else 8
+    return 4 if mt <= 4 else 6 if mt <= 6 or mt > 16 else 8
 
 
 def rb_of_slots(m: int) -> int:
@@ -293,6 +296,7 @@ def compile_tail(mode: str, mpg: int, rb: int = 2, ts: bool = False, groups: int
                     send_done(row, e)
                     if const_expr(mode == "ar"):
                         spin_load(mine + F2 + (fx.Int64(row) * WORLD + fx.Int64(lane)) * 4, e)
+            fx.gpu.barrier()  # every wave has read the counter: a later one would wait for the next call's epoch
             buffer_ops.buffer_store(e, cr, rb, mask=tx == 0)
             stamp(6, True)
 

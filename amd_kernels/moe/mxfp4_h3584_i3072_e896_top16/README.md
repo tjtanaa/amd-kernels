@@ -15,6 +15,8 @@ atomic adds); no atomics into outputs, two runs bit for bit, graph replay = eage
 
 - `MoeWeights.from_shuffled` / `MoeWeights.from_checkpoint`: a layer's experts as vLLM holds them / from row-major
   checkpoint tensors (shuffled once), before graph capture.
+- `MoeWeights.pack_scales`: a second, 2-bit copy of the weights' block scales (`scales2.py`) that the one-launch kernel
+  then reads; same bits, 48 MB a layer.
 - `mxfp4_moe_experts`: the experts of one call, GEMM1 + GEMM2 in one launch then the slot sum (an
   `amd_kernels.warm_up` entry: the first call compiles everything).
 - `Sort.from_aux`: the sort from the router entry's `make_aux` (`moe/router_sigmoid_bias_top16_e896_h7168`).
